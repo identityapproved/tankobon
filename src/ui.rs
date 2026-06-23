@@ -57,7 +57,9 @@ fn render_view(frame: &mut Frame, app: &mut App, area: Rect) {
             frame.render_stateful_widget(StatefulImage::default(), inner, protocol);
         }
         None => {
-            let msg = Paragraph::new("could not load image");
+            // Page not decoded yet (or decode failed); the background loader
+            // will fill it in shortly.
+            let msg = Paragraph::new("loading…");
             frame.render_widget(msg, inner);
         }
     }

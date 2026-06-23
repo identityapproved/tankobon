@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 
+use crate::loader::Loader;
 use crate::scan;
 
 /// Which screen the app is currently showing.
@@ -45,21 +46,24 @@ impl App {
         }
     }
 
-    /// Ensure `current_image` holds the decoded protocol for the current page.
-    /// Cheap to call every frame: it only decodes when the page actually
-    /// changed. Call before drawing while in View mode.
-    pub fn ensure_image(&mut self, picker: &mut Picker) {
+    /// Build `current_image` for the current page from the loader's cache, if
+    /// its decode has finished. Cheap to call every frame: it rebuilds only
+    /// when the page changed, and leaves a `None` (loading) state until the
+    /// background decode lands. Call before drawing while in View mode.
+    pub fn refresh_image(&mut self, picker: &mut Picker, loader: &Loader) {
         if self.mode != Mode::View {
             return;
         }
         if self.image_page == Some(self.page) {
             return;
         }
-        self.current_image = self
-            .entries
-            .get(self.page)
-            .and_then(|path| load_protocol(picker, path));
-        self.image_page = Some(self.page);
+        if let Some(image) = loader.get(self.page) {
+            self.current_image = Some(picker.new_resize_protocol(image.clone()));
+            self.image_page = Some(self.page);
+        } else {
+            // Not decoded yet: show the loading fallback, retry next frame.
+            self.current_image = None;
+        }
     }
 
     /// Number of pages found.
@@ -139,11 +143,4 @@ impl App {
             self.page -= 1;
         }
     }
-}
-
-/// Decode `path` into a resize-aware image protocol the picker can render.
-/// Returns `None` if the file can't be opened or decoded.
-fn load_protocol(picker: &mut Picker, path: &Path) -> Option<StatefulProtocol> {
-    let img = image::ImageReader::open(path).ok()?.decode().ok()?;
-    Some(picker.new_resize_protocol(img))
 }
