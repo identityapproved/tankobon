@@ -1,0 +1,10 @@
+[package]
+name = "tankobon"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal manga/comic volume reader (TUI)"
+license = "Apache-2.0"
+repository = "https://github.com/identityapproved/tankobon"
+readme = "README.md"
+
+[dependencies]
