@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
 
 use crate::scan;
 
@@ -21,6 +23,10 @@ pub struct App {
     pub selected: usize,
     pub page: usize,
     pub quit: bool,
+    /// Decoded image protocol for the page currently shown in View mode.
+    pub current_image: Option<StatefulProtocol>,
+    /// Which page `current_image` was built for, to avoid re-decoding per frame.
+    image_page: Option<usize>,
 }
 
 impl App {
@@ -34,7 +40,26 @@ impl App {
             selected: 0,
             page: 0,
             quit: false,
+            current_image: None,
+            image_page: None,
         }
+    }
+
+    /// Ensure `current_image` holds the decoded protocol for the current page.
+    /// Cheap to call every frame: it only decodes when the page actually
+    /// changed. Call before drawing while in View mode.
+    pub fn ensure_image(&mut self, picker: &mut Picker) {
+        if self.mode != Mode::View {
+            return;
+        }
+        if self.image_page == Some(self.page) {
+            return;
+        }
+        self.current_image = self
+            .entries
+            .get(self.page)
+            .and_then(|path| load_protocol(picker, path));
+        self.image_page = Some(self.page);
     }
 
     /// Number of pages found.
@@ -114,4 +139,11 @@ impl App {
             self.page -= 1;
         }
     }
+}
+
+/// Decode `path` into a resize-aware image protocol the picker can render.
+/// Returns `None` if the file can't be opened or decoded.
+fn load_protocol(picker: &mut Picker, path: &Path) -> Option<StatefulProtocol> {
+    let img = image::ImageReader::open(path).ok()?.decode().ok()?;
+    Some(picker.new_resize_protocol(img))
 }

@@ -9,5 +9,7 @@ readme = "README.md"
 
 [dependencies]
 ratatui = "0.29"
+ratatui-image = "4"
+image = "0.25"
 walkdir = "2"
 natord = "1.0"

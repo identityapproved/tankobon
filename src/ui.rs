@@ -5,11 +5,12 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
+use ratatui_image::StatefulImage;
 
 use crate::app::{App, Mode};
 
 /// Top-level render entry point: body area plus a one-line status bar.
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &mut App) {
     let chunks =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(frame.area());
 
@@ -44,17 +45,22 @@ fn render_browse(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn render_view(frame: &mut Frame, app: &App, area: Rect) {
-    // Placeholder until ratatui-image / kitty rendering lands.
-    let body = match app.entries.get(app.page) {
-        Some(path) => format!("[image view placeholder]\n\n{}", path.display()),
-        None => "no pages found".to_string(),
-    };
+fn render_view(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::default().borders(Borders::ALL).title(" view ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let paragraph =
-        Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(" view "));
-
-    frame.render_widget(paragraph, area);
+    match &mut app.current_image {
+        Some(protocol) => {
+            // StatefulImage resizes the source to fit `inner` and renders via
+            // the detected terminal graphics protocol (kitty/sixel/iterm2).
+            frame.render_stateful_widget(StatefulImage::default(), inner, protocol);
+        }
+        None => {
+            let msg = Paragraph::new("could not load image");
+            frame.render_widget(msg, inner);
+        }
+    }
 }
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {

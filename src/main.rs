@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui_image::picker::Picker;
 
 use crate::app::App;
 
@@ -25,8 +26,12 @@ fn main() -> std::io::Result<()> {
 }
 
 fn run(terminal: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
+    // Query the terminal (now in raw mode) for font size + graphics protocol.
+    let mut picker = Picker::from_query_stdio().map_err(std::io::Error::other)?;
+
     while !app.quit {
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        app.ensure_image(&mut picker);
+        terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         // Blocking read; Resize events fall through and the next draw reflows.
         match event::read()? {
