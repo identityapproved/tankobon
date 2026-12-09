@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -17,7 +18,7 @@ struct Request {
 struct Decoded {
     epoch: u64,
     index: usize,
-    image: Option<DynamicImage>,
+    image: Option<Arc<DynamicImage>>,
 }
 
 /// Background image decoder with an in-memory cache.
@@ -29,7 +30,7 @@ struct Decoded {
 pub struct Loader {
     requests: Sender<Request>,
     results: Receiver<Decoded>,
-    cache: HashMap<usize, DynamicImage>,
+    cache: HashMap<usize, Arc<DynamicImage>>,
     inflight: HashSet<usize>,
     /// Indices whose decode failed, so the UI can show an error and we don't
     /// re-request them in a tight loop.
@@ -52,7 +53,8 @@ impl Loader {
             while let Ok(req) = req_rx.recv() {
                 let image = image::ImageReader::open(&req.path)
                     .ok()
-                    .and_then(|reader| reader.decode().ok());
+                    .and_then(|reader| reader.decode().ok())
+                    .map(|img| Arc::new(crate::render::normalize(img)));
                 let decoded = Decoded {
                     epoch: req.epoch,
                     index: req.index,
@@ -121,7 +123,7 @@ impl Loader {
     }
 
     /// The decoded image for `index`, if it is already cached.
-    pub fn get(&self, index: usize) -> Option<&DynamicImage> {
+    pub fn get(&self, index: usize) -> Option<&Arc<DynamicImage>> {
         self.cache.get(&index)
     }
 

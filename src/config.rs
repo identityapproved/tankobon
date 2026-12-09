@@ -17,6 +17,11 @@ pub struct Config {
     /// softer image. `None` = uncapped (full viewport).
     #[serde(default)]
     pub render_max_edge: Option<u32>,
+    /// Gray levels for black-and-white pages on sixel (2-256, default 32).
+    /// Fewer encode faster and send less data; 16 is still fine for most
+    /// line art, more smooths gradients.
+    #[serde(default)]
+    pub sixel_gray_levels: Option<u16>,
 }
 
 /// Directory holding tankobon's config, honoring `$XDG_CONFIG_HOME`.

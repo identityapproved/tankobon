@@ -1,39 +1,17 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
-use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::protocol::Protocol;
 
 use crate::config::{self, Config};
 use crate::loader::Loader;
+use crate::render::{self, FitMode, Job, Quality, Rendered, Renderer};
 use crate::scan::{self, Entry, EntryKind};
 
-/// How a page is scaled to the viewport before zoom is applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FitMode {
-    /// Scale so the page width fills the viewport width.
-    Width,
-    /// Scale so the page height fills the viewport height (default).
-    Height,
-}
-
-impl FitMode {
-    fn toggle(self) -> Self {
-        match self {
-            FitMode::Width => FitMode::Height,
-            FitMode::Height => FitMode::Width,
-        }
-    }
-
-    /// Short tag for the status bar.
-    pub fn tag(self) -> &'static str {
-        match self {
-            FitMode::Width => "W",
-            FitMode::Height => "H",
-        }
-    }
-}
+/// Quiet time after the last pan/zoom before the full-quality redraw.
+const FINE_DELAY: Duration = Duration::from_millis(150);
 
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 8.0;
@@ -50,6 +28,12 @@ pub enum Mode {
     Setup,
 }
 
+/// An encoded page window ready to draw.
+pub struct Shown {
+    pub protocol: Protocol,
+    pub cells: (u16, u16),
+}
+
 /// Whole application state.
 pub struct App {
     pub mode: Mode,
@@ -64,26 +48,30 @@ pub struct App {
     pub selected: usize,
     pub page: usize,
     pub quit: bool,
-    /// Decoded image protocol for the page currently shown in View mode.
-    pub current_image: Option<StatefulProtocol>,
+    /// Last encoded window from the render worker (may lag the view state
+    /// by one render; kept on screen instead of blanking).
+    pub shown: Option<Shown>,
     /// Fit strategy for the current page.
     pub view_fit: FitMode,
     /// Zoom multiplier on top of the fit scale.
     view_zoom: f32,
     /// Pan offset into the scaled image, in scaled-image pixels.
     view_off: (i64, i64),
-    /// Set when the displayed protocol must be rebuilt next refresh.
+    /// Set when a new render must be submitted next refresh.
     view_dirty: bool,
-    /// Last built protocol's page, so a settled View doesn't rebuild per frame.
-    image_page: Option<usize>,
+    /// Quality for the next submit: Fast while the user pans/zooms.
+    next_quality: Quality,
+    /// When to submit the Fine redraw that follows a Fast one.
+    fine_due: Option<Instant>,
+    /// (page, pre-scaled size) the worker last cached at Fine quality; pans
+    /// over it are crop-only, so they go out Fine straight away.
+    fine_cached: Option<(usize, (u32, u32))>,
     /// True after a lone `g`, so the next `g` (gg) pans to the top.
     pending_g: bool,
     /// Last viewport size in pixels, used to size pan steps and clamp offsets.
     view_vp: (u32, u32),
-    /// Cell size of the windowed image, used to center it in View.
-    pub view_cells: (u16, u16),
-    /// Configured cap on the displayed long edge (px); persisted back on save.
-    render_max_edge: Option<u32>,
+    /// Loaded config; saved back whole so unknown-to-this-screen fields survive.
+    config: Config,
     /// Set when `cwd` changed, so the loader's index-keyed cache can be cleared.
     dir_changed: bool,
     /// True when the current page's decode failed (drives the View error text).
@@ -92,25 +80,25 @@ pub struct App {
 
 impl App {
     /// Open the library browser rooted at `library_root`.
-    pub fn browse(library_root: PathBuf, render_max_edge: Option<u32>) -> Self {
+    pub fn browse(library_root: PathBuf, config: Config) -> Self {
         Self::with(
             Mode::Browse,
             Some(library_root.clone()),
             library_root,
-            render_max_edge,
+            config,
         )
     }
 
     /// Open the first-run picker, free to roam the filesystem from `start`.
-    pub fn setup(start: PathBuf, render_max_edge: Option<u32>) -> Self {
-        Self::with(Mode::Setup, None, start, render_max_edge)
+    pub fn setup(start: PathBuf, config: Config) -> Self {
+        Self::with(Mode::Setup, None, start, config)
     }
 
     fn with(
         mode: Mode,
         library_root: Option<PathBuf>,
         cwd: PathBuf,
-        render_max_edge: Option<u32>,
+        config: Config,
     ) -> Self {
         let mut app = Self {
             mode,
@@ -121,16 +109,17 @@ impl App {
             selected: 0,
             page: 0,
             quit: false,
-            current_image: None,
+            shown: None,
             view_fit: FitMode::Height,
             view_zoom: 1.0,
             view_off: (0, 0),
             view_dirty: true,
-            image_page: None,
+            next_quality: Quality::Fine,
+            fine_due: None,
+            fine_cached: None,
             pending_g: false,
             view_vp: (0, 0),
-            view_cells: (0, 0),
-            render_max_edge,
+            config,
             dir_changed: false,
             view_failed: false,
         };
@@ -152,83 +141,94 @@ impl App {
         self.selected = 0;
     }
 
-    /// Rebuild `current_image` for the current page, applying fit, zoom and pan
-    /// into `inner` (the viewport in cells). Cheap when settled: it only rebuilds
-    /// when the page changed or a view parameter is dirty. Leaves `None`
-    /// (loading) until the background decode lands. Call before drawing in View.
-    pub fn refresh_view(&mut self, picker: &mut Picker, loader: &Loader, inner: Rect) {
+    /// Submit a render for the current view state when it changed. Cheap when
+    /// settled. Leaves the old image on screen until the worker answers.
+    pub fn refresh_view(
+        &mut self,
+        font: (u16, u16),
+        loader: &Loader,
+        renderer: &mut Renderer,
+        inner: Rect,
+        now: Instant,
+    ) {
         if self.mode != Mode::View {
             return;
         }
-
-        let (fw, fh) = picker.font_size();
-        let vw = inner.width as u32 * fw as u32;
-        let vh = inner.height as u32 * fh as u32;
-        self.view_vp = (vw, vh);
-
-        if !self.view_dirty && self.image_page == Some(self.page) {
+        let vp = (
+            inner.width as u32 * font.0 as u32,
+            inner.height as u32 * font.1 as u32,
+        );
+        if vp != self.view_vp {
+            self.view_vp = vp;
+            self.mark(Quality::Fine);
+        }
+        if self.fine_due.is_some_and(|due| now >= due) {
+            self.fine_due = None;
+            self.mark(Quality::Fine);
+        }
+        if !self.view_dirty || vp.0 == 0 || vp.1 == 0 {
             return;
         }
-        if vw == 0 || vh == 0 {
-            return;
-        }
-
         let Some(source) = loader.get(self.page) else {
-            // Not decoded yet (or the decode failed): show the loading/error
-            // fallback and retry next frame.
-            self.current_image = None;
+            // Not decoded yet (or failed): stay dirty and retry next frame.
             self.view_failed = loader.failed(self.page);
             return;
         };
         self.view_failed = false;
 
-        // Virtual scaled-image size for the current fit + zoom. We never build it
-        // in full: instead we map the visible window back to a source region,
-        // crop that (cheap), and scale only those pixels — so the work is bounded
-        // by the viewport, not by the zoom level.
-        let (w, h) = (source.width().max(1), source.height().max(1));
-        let base = match self.view_fit {
-            FitMode::Width => vw as f32 / w as f32,
-            FitMode::Height => vh as f32 / h as f32,
+        let geom = render::geometry(
+            (source.width(), source.height()),
+            vp,
+            self.view_fit,
+            self.view_zoom,
+            self.view_off,
+            self.config.render_max_edge,
+        );
+        self.view_off = geom.off;
+
+        let cached = geom.prescalable() && self.fine_cached == Some((self.page, geom.pre));
+        let quality = if cached {
+            Quality::Fine
+        } else {
+            self.next_quality
         };
-        let scale = (base * self.view_zoom).max(f32::MIN_POSITIVE);
-        let sw = ((w as f32 * scale).round() as u32).max(1);
-        let sh = ((h as f32 * scale).round() as u32).max(1);
+        self.fine_due = (quality == Quality::Fast).then(|| now + FINE_DELAY);
+        if quality == Quality::Fine && geom.prescalable() {
+            self.fine_cached = Some((self.page, geom.pre));
+        }
 
-        // Visible window in scaled pixels at the clamped pan offset.
-        let cw = vw.min(sw);
-        let ch = vh.min(sh);
-        let ox = self.view_off.0.clamp(0, sw.saturating_sub(cw) as i64);
-        let oy = self.view_off.1.clamp(0, sh.saturating_sub(ch) as i64);
-        self.view_off = (ox, oy);
-
-        // Corresponding region in source pixels. We hand this sub-image to the
-        // protocol untouched; the protocol resizes it once to the render area
-        // (see `render_view`'s Resize::Scale), so we avoid a second full resize.
-        let rx = ((ox as f32 / scale) as u32).min(w - 1);
-        let ry = ((oy as f32 / scale) as u32).min(h - 1);
-        let rw = ((cw as f32 / scale).ceil() as u32).clamp(1, w - rx);
-        let rh = ((ch as f32 / scale).ceil() as u32).clamp(1, h - ry);
-        let region = source.crop_imm(rx, ry, rw, rh);
-
-        // Cap the displayed long edge: encode fewer pixels (faster on sixel) at
-        // the cost of a smaller image. `render_view`'s Scale resizes the region
-        // to these cells, so the encode size follows the cap.
-        let cap = self.render_max_edge.unwrap_or(u32::MAX).max(1);
-        let (ow, oh) = match cw.max(ch) {
-            long if long > cap => {
-                let r = cap as f32 / long as f32;
-                (
-                    ((cw as f32 * r).round() as u32).max(1),
-                    ((ch as f32 * r).round() as u32).max(1),
-                )
-            }
-            _ => (cw, ch),
-        };
-        self.view_cells = (ow.div_ceil(fw as u32) as u16, oh.div_ceil(fh as u32) as u16);
-        self.current_image = Some(picker.new_resize_protocol(region));
-        self.image_page = Some(self.page);
+        renderer.submit(Job {
+            source: source.clone(),
+            geom,
+            quality,
+            cells: geom.cells(font),
+        });
         self.view_dirty = false;
+        self.next_quality = Quality::Fine;
+    }
+
+    /// Take a finished render; failed encodes keep the previous image.
+    pub fn accept(&mut self, done: Rendered) {
+        if let Some(protocol) = done.protocol {
+            self.shown = Some(Shown {
+                protocol,
+                cells: done.cells,
+            });
+        }
+    }
+
+    /// When the loop must wake for the pending Fine redraw, if any.
+    pub fn fine_due(&self) -> Option<Instant> {
+        self.fine_due
+    }
+
+    /// Request a new render. Fast wins within one frame, since it means the
+    /// user is still moving; the Fine redraw follows once they stop.
+    fn mark(&mut self, quality: Quality) {
+        if !self.view_dirty || quality == Quality::Fast {
+            self.next_quality = quality;
+        }
+        self.view_dirty = true;
     }
 
     /// Number of browse rows.
@@ -310,7 +310,7 @@ impl App {
     /// the real bounds on the next refresh.
     fn pan_vertical_extreme(&mut self, to_bottom: bool) {
         self.view_off.1 = if to_bottom { i64::MAX / 2 } else { 0 };
-        self.view_dirty = true;
+        self.mark(Quality::Fast);
     }
 
     /// Pan by a tenth of the viewport in the given direction (clamped on refresh).
@@ -319,14 +319,14 @@ impl App {
         let step_y = (self.view_vp.1 / 10).max(1) as i64;
         self.view_off.0 += dx as i64 * step_x;
         self.view_off.1 += dy as i64 * step_y;
-        self.view_dirty = true;
+        self.mark(Quality::Fast);
     }
 
     fn toggle_fit(&mut self) {
         self.view_fit = self.view_fit.toggle();
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.view_dirty = true;
+        self.mark(Quality::Fine);
     }
 
     fn zoom_by(&mut self, factor: f32) {
@@ -340,14 +340,14 @@ impl App {
         };
         self.view_off = (remap(self.view_off.0, vw), remap(self.view_off.1, vh));
         self.view_zoom = new_zoom;
-        self.view_dirty = true;
+        self.mark(Quality::Fast);
     }
 
     /// Reset zoom to fit and recenter; keeps the current fit mode.
     fn reset_view(&mut self) {
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.view_dirty = true;
+        self.mark(Quality::Fine);
     }
 
     fn on_key_setup(&mut self, code: KeyCode) {
@@ -409,6 +409,9 @@ impl App {
     fn enter_dir(&mut self, path: PathBuf) {
         self.cwd = path;
         self.dir_changed = true;
+        // Page indices repeat across directories: forget renders of the old one.
+        self.shown = None;
+        self.fine_cached = None;
         self.rescan();
     }
 
@@ -428,10 +431,8 @@ impl App {
     /// to the library browser.
     fn set_library_here(&mut self) {
         let library = self.cwd.clone();
-        let _ = config::save(&Config {
-            library: Some(library.clone()),
-            render_max_edge: self.render_max_edge,
-        });
+        self.config.library = Some(library.clone());
+        let _ = config::save(&self.config);
         self.library_root = Some(library);
         self.mode = Mode::Browse;
         self.rescan();
@@ -454,6 +455,6 @@ impl App {
     fn goto_page(&mut self, page: usize) {
         self.page = page;
         self.view_off = (0, 0);
-        self.view_dirty = true;
+        self.mark(Quality::Fine);
     }
 }

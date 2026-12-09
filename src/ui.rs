@@ -5,8 +5,7 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
-use image::imageops::FilterType;
-use ratatui_image::{Resize, StatefulImage};
+use ratatui_image::Image;
 
 use crate::app::{App, Mode};
 use crate::scan::{Entry, EntryKind};
@@ -73,18 +72,15 @@ fn render_view(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let target = center_rect(inner, app.view_cells);
-    match &mut app.current_image {
-        Some(protocol) => {
-            // The protocol holds the cropped source window; Scale resizes it
-            // once to fill `target`, up or down. Triangle (bilinear) keeps
-            // gradients smooth instead of the blocky squares of Nearest.
-            let image =
-                StatefulImage::default().resize(Resize::Scale(Some(FilterType::Triangle)));
-            frame.render_stateful_widget(image, target, protocol);
+    let failed = app.current_failed();
+    match &mut app.shown {
+        // The worker encoded exactly `cells`, so this only places it.
+        Some(shown) if !failed => {
+            let target = center_rect(inner, shown.cells);
+            frame.render_widget(Image::new(&mut shown.protocol), target);
         }
-        None => {
-            let msg = if app.current_failed() {
+        _ => {
+            let msg = if failed {
                 "failed to decode page"
             } else {
                 "loading…"
