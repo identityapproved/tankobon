@@ -7,14 +7,17 @@ use image::DynamicImage;
 
 /// A page decode request handed to the worker thread.
 struct Request {
+    epoch: u64,
     index: usize,
     path: PathBuf,
 }
 
-/// A decoded page returned from the worker thread.
+/// A decode result returned from the worker thread. `image` is `None` when the
+/// open/decode failed.
 struct Decoded {
+    epoch: u64,
     index: usize,
-    image: DynamicImage,
+    image: Option<DynamicImage>,
 }
 
 /// Background image decoder with an in-memory cache.
@@ -28,6 +31,13 @@ pub struct Loader {
     results: Receiver<Decoded>,
     cache: HashMap<usize, DynamicImage>,
     inflight: HashSet<usize>,
+    /// Indices whose decode failed, so the UI can show an error and we don't
+    /// re-request them in a tight loop.
+    failed: HashSet<usize>,
+    /// Bumped by `clear` so decodes queued for a previous directory are dropped
+    /// when they land, instead of poisoning the new directory's cache (the
+    /// cache is keyed by page index, which is reused across directories).
+    epoch: u64,
 }
 
 impl Loader {
@@ -40,13 +50,15 @@ impl Loader {
             // The current page is requested first, so it decodes before its
             // neighbours.
             while let Ok(req) = req_rx.recv() {
-                let Ok(reader) = image::ImageReader::open(&req.path) else {
-                    continue;
+                let image = image::ImageReader::open(&req.path)
+                    .ok()
+                    .and_then(|reader| reader.decode().ok());
+                let decoded = Decoded {
+                    epoch: req.epoch,
+                    index: req.index,
+                    image,
                 };
-                let Ok(image) = reader.decode() else {
-                    continue;
-                };
-                if res_tx.send(Decoded { index: req.index, image }).is_err() {
+                if res_tx.send(decoded).is_err() {
                     break;
                 }
             }
@@ -57,32 +69,65 @@ impl Loader {
             results: res_rx,
             cache: HashMap::new(),
             inflight: HashSet::new(),
+            failed: HashSet::new(),
+            epoch: 0,
         }
     }
 
-    /// Move any finished decodes into the cache. Call once per frame.
+    /// Move any finished decodes into the cache. Call once per frame. Results
+    /// from a superseded epoch (a previous directory) are discarded.
     pub fn drain(&mut self) {
         while let Ok(decoded) = self.results.try_recv() {
+            if decoded.epoch != self.epoch {
+                continue;
+            }
             self.inflight.remove(&decoded.index);
-            self.cache.insert(decoded.index, decoded.image);
+            match decoded.image {
+                Some(image) => {
+                    self.failed.remove(&decoded.index);
+                    self.cache.insert(decoded.index, image);
+                }
+                None => {
+                    self.failed.insert(decoded.index);
+                }
+            }
         }
     }
 
-    /// Queue a decode for `index` unless it is already cached or in flight.
+    /// Queue a decode for `index` unless it is already cached, in flight, or
+    /// already known to have failed.
     pub fn request(&mut self, index: usize, path: &Path) {
-        if self.cache.contains_key(&index) || self.inflight.contains(&index) {
+        if self.cache.contains_key(&index)
+            || self.inflight.contains(&index)
+            || self.failed.contains(&index)
+        {
             return;
         }
         self.inflight.insert(index);
         let _ = self.requests.send(Request {
+            epoch: self.epoch,
             index,
             path: path.to_path_buf(),
         });
     }
 
+    /// Drop all cached and in-flight decodes (e.g. on a directory change) so
+    /// reused page indices don't return the previous directory's images.
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.inflight.clear();
+        self.failed.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// The decoded image for `index`, if it is already cached.
     pub fn get(&self, index: usize) -> Option<&DynamicImage> {
         self.cache.get(&index)
+    }
+
+    /// Whether `index`'s decode failed.
+    pub fn failed(&self, index: usize) -> bool {
+        self.failed.contains(&index)
     }
 
     /// Drop cached pages further than `radius` from `center` to bound memory.

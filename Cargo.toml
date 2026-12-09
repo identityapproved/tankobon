@@ -13,3 +13,5 @@ ratatui-image = "4"
 image = "0.25"
 walkdir = "2"
 natord = "1.0"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
