@@ -79,9 +79,7 @@ pages.
 | [WezTerm](https://wezterm.org) | kitty, iTerm2, sixel |
 | [Konsole](https://apps.kde.org/konsole/) | sixel, iTerm2 |
 
-Black-and-white pages go out as a gray ramp and colour pages through a fixed
-dithered palette, so sixel stays fast even on slow CPUs. Run it straight in
-the terminal, not inside tmux.
+Run it straight in the terminal, not inside tmux.
 
 ## (•̀ᴗ•́)و Tests
 
@@ -89,7 +87,76 @@ the terminal, not inside tmux.
 cargo test
 ```
 
-To time one render step on your own hardware with a real page:
+The benchmark has its own command, see Performance.
+
+## ( ゚∀゚)ε=ε=ε= Performance
+
+Sixel is the slow protocol, so tankobon encodes it itself instead of leaving
+it to ratatui-image: black-and-white pages go out as a gray ramp, colour
+pages through a fixed dithered palette. Resize and encode run on a worker
+thread, held keys are coalesced into one render, and the page scaled for the
+current zoom is cached while U are idle, so a pan is just a crop.
+
+### (◕‿◕)b Options
+
+In rough order of impact on sixel:
+
+- `sixel_gray_levels` - colours per black-and-white page. The default 32
+  covers line art and screentone. On the machine below a pan step takes
+  47 / 58 / 72 ms at 16 / 32 / 64 levels; fewer levels also send less data
+  for the terminal to parse.
+- `render_max_edge` - caps the encoded long edge in pixels. Mostly useful on
+  big windows; with the encoders above most machines no longer need it.
+- the terminal - kitty and iTerm2 graphics skip sixel entirely and are faster
+  still for colour.
+
+### (⊙\_☉) Benchmarks
+
+One render step (compose + encode) on a 1800x1000 px window, page scaled to
+1600x2400 and fit to width. Mean and standard deviation of 10 runs, version
+0.1.0. "Old path" is the pre-worker pipeline: crop, Triangle resize and
+ratatui-image's sixel encode, the same for every step. "First frame" is
+what a page turn shows at once (nearest-neighbour); "settled" is the sharp
+frame that replaces it 150 ms after the last key. Terminal draw time is not
+included.
+
+<table>
+  <thead>
+    <tr>
+      <th colspan=2 rowspan=2/>
+      <th colspan=5> Step </th>
+    </tr>
+    <tr>
+      <th> first frame </th>
+      <th> settled </th>
+      <th> pan </th>
+      <th> zoom </th>
+      <th> old path </th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan=2> Pentium N3540 <br> 4 cores, 2.16 GHz </th>
+      <th> gray page </th>
+      <td align=right> 93ms ± 9ms </td>
+      <td align=right> 174ms ± 13ms </td>
+      <td align=right> 58ms ± 2ms </td>
+      <td align=right> 96ms ± 11ms </td>
+      <td align=right> 1770ms ± 75ms </td>
+    </tr>
+    <tr>
+      <th> colour page </th>
+      <td align=right> 102ms ± 1ms </td>
+      <td align=right> 312ms ± 14ms </td>
+      <td align=right> 72ms ± 10ms </td>
+      <td align=right> 101ms ± 11ms </td>
+      <td align=right> 10805ms ± 1102ms </td>
+    </tr>
+  </tbody>
+</table>
+
+To add a row for your machine, run it once with a black-and-white page and
+once with a colour one:
 
 ```sh
 TANKOBON_BENCH_IMG=~/manga/vol1/001.jpg \
@@ -102,25 +169,6 @@ TANKOBON_BENCH_IMG=~/manga/vol1/001.jpg \
 terminal never answered the graphics query. Start tankobon directly in a
 graphics-capable terminal rather than through tmux, a detached session or a
 pipe.
-
-## ┌(;￣◇￣)┘ Versioning
-
-This project follows [Semantic Versioning](https://semver.org).
-
-- Pre-1.0 (`0.y.z`): the public surface is unstable. Minor bumps (`0.1` to
-  `0.2`) may include breaking changes; patch bumps (`0.1.0` to `0.1.1`) are
-  fixes only.
-- `v0.1.0` is the initial scaffold.
-- Releases are tagged `vMAJOR.MINOR.PATCH` on `main`.
-
-Roadmap: v0.1 = flat directory scan + page view; v0.2 = nested chapter
-hierarchy.
-
-## (੭ˊᵕˋ)੭₎₎ Branching
-
-- `main` - release/stable.
-- `develop` - integration branch for ongoing work.
-- `feature/*` - short-lived branches off `develop`.
 
 ## ヾ(•∇•)ﾉ✧ License
 
