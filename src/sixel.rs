@@ -34,17 +34,23 @@ const CUBE: usize = 6;
 pub fn encode_rgb(pixels: &[u8], w: usize, h: usize) -> String {
     debug_assert_eq!(pixels.len(), w * h * 3);
     let top = (CUBE - 1) as i32;
-    // Spread one quantization step (255 / top) over the 16 Bayer thresholds.
+    // Spread one quantization step (255 / top) over the 16 Bayer thresholds;
+    // lut[threshold][value] is the cube level, so no division per pixel.
     let step = 255 / top;
+    let mut lut = [[0u8; 256]; 16];
+    for (b, row) in lut.iter_mut().enumerate() {
+        let t = (b as i32 * 2 - 15) * step / 32;
+        for (v, slot) in row.iter_mut().enumerate() {
+            *slot = (((v as i32 + t).clamp(0, 255) * top + 127) / 255) as u8;
+        }
+    }
     let mut indices = vec![0u8; w * h];
-    for y in 0..h {
-        let row = &pixels[y * w * 3..(y + 1) * w * 3];
+    for (y, (row, out)) in pixels.chunks_exact(w * 3).zip(indices.chunks_exact_mut(w)).enumerate() {
         let bayer = &BAYER[y & 3];
-        for x in 0..w {
-            let t = (bayer[x & 3] as i32 * 2 - 15) * step / 32;
-            let q = |v: u8| (((v as i32 + t).clamp(0, 255) * top + 127) / 255) as usize;
-            let p = &row[x * 3..x * 3 + 3];
-            indices[y * w + x] = (q(p[0]) * CUBE * CUBE + q(p[1]) * CUBE + q(p[2])) as u8;
+        for (x, (p, slot)) in row.as_chunks::<3>().0.iter().zip(out.iter_mut()).enumerate() {
+            let q = &lut[bayer[x & 3] as usize];
+            let (r, g, b) = (q[p[0] as usize], q[p[1] as usize], q[p[2] as usize]);
+            *slot = r * CUBE as u8 * CUBE as u8 + g * CUBE as u8 + b;
         }
     }
     let palette: Vec<[u8; 3]> = (0..CUBE * CUBE * CUBE)

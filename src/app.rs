@@ -326,7 +326,7 @@ impl App {
         self.view_fit = self.view_fit.toggle();
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.mark(Quality::Fine);
+        self.mark(Quality::Fast);
     }
 
     fn zoom_by(&mut self, factor: f32) {
@@ -347,7 +347,7 @@ impl App {
     fn reset_view(&mut self) {
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.mark(Quality::Fine);
+        self.mark(Quality::Fast);
     }
 
     fn on_key_setup(&mut self, code: KeyCode) {
@@ -455,6 +455,6 @@ impl App {
     fn goto_page(&mut self, page: usize) {
         self.page = page;
         self.view_off = (0, 0);
-        self.mark(Quality::Fine);
+        self.mark(Quality::Fast);
     }
 }

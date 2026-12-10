@@ -299,6 +299,7 @@ impl Encoder {
         let gray = |px: &[u8]| crate::sixel::encode_gray(px, w, h, self.gray_levels);
         let mut data = match (&image, quality) {
             (DynamicImage::ImageLuma8(g), _) => gray(g.as_raw()),
+            (DynamicImage::ImageRgb8(c), _) => crate::sixel::encode_rgb(c.as_raw(), w, h),
             (other, _) => crate::sixel::encode_rgb(other.to_rgb8().as_raw(), w, h),
         };
         if self.is_tmux {
@@ -372,18 +373,18 @@ fn compose(cache: &Option<Prescaled>, job: &Job) -> DynamicImage {
 
 /// Resize to exactly `size`. image's float resampler is 4-15x slower on
 /// low-end CPUs, so: integer area-average (`thumbnail`, which also keeps
-/// screentones from moire) for downscaling and settled upscaling, and plain
-/// nearest-neighbour for upscaling while keys are arriving.
+/// screentones from moire) once settled, and plain nearest-neighbour for the
+/// Fast frame shown while keys are arriving or a page first appears.
 fn resize(img: &DynamicImage, size: (u32, u32), quality: Quality) -> DynamicImage {
     let (w, h) = (size.0.max(1), size.1.max(1));
     if (img.width(), img.height()) == (w, h) {
         return img.clone();
     }
-    let nearest_up = quality == Quality::Fast && (w > img.width() || h > img.height());
+    let fast = quality == Quality::Fast;
     match img {
-        DynamicImage::ImageLuma8(buf) if nearest_up => nearest(buf, w, h).into(),
+        DynamicImage::ImageLuma8(buf) if fast => nearest(buf, w, h).into(),
         DynamicImage::ImageLuma8(buf) => imageops::thumbnail(buf, w, h).into(),
-        DynamicImage::ImageRgb8(buf) if nearest_up => nearest(buf, w, h).into(),
+        DynamicImage::ImageRgb8(buf) if fast => nearest(buf, w, h).into(),
         DynamicImage::ImageRgb8(buf) => imageops::thumbnail(buf, w, h).into(),
         other => img_resize_fallback(other, w, h),
     }
@@ -513,64 +514,122 @@ mod tests {
         assert!(s.data.ends_with("\x1b\\"));
     }
 
-    /// Times compose + encode per step on a real page. Run with
+    /// Times one render step (compose + encode) per view action on a real
+    /// page, against the pre-0.2 path (region crop, Triangle resize,
+    /// ratatui-image sixel). The page is normalized like the loader does, so
+    /// pass a colour page and a black-and-white page separately. Run with
     /// `TANKOBON_BENCH_IMG=<page> cargo test --release bench_pan --
-    /// --ignored --nocapture`.
+    /// --ignored --nocapture`; `TANKOBON_BENCH_RUNS` sets the run count and
+    /// `TANKOBON_BENCH_GRAY_LEVELS` the sixel gray levels.
     #[test]
     #[ignore]
     fn bench_pan() {
         use std::time::Instant;
 
         let path = std::env::var_os("TANKOBON_BENCH_IMG").expect("TANKOBON_BENCH_IMG");
-        let raw = image::open(path).unwrap();
-        let raw = raw.resize_exact(PAGE.0, PAGE.1, FilterType::Triangle);
+        let runs: usize = std::env::var("TANKOBON_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10)
+            .max(2);
+        let raw = image::open(path)
+            .unwrap()
+            .resize_exact(PAGE.0, PAGE.1, FilterType::Triangle);
+        let src = Arc::new(normalize(raw));
+        let kind = if src.as_luma8().is_some() { "gray" } else { "colour" };
         let mut picker = Picker::from_fontsize((8, 16));
         picker.set_protocol_type(ProtocolType::Sixel);
+        let gray_levels = std::env::var("TANKOBON_BENCH_GRAY_LEVELS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(GRAY_LEVELS);
         let enc = Encoder {
             picker,
             is_tmux: false,
-            gray_levels: GRAY_LEVELS,
+            gray_levels,
+        };
+        let geom_at = |zoom: f32, oy: i64| geometry(PAGE, VP, FitMode::Width, zoom, (0, oy), None);
+        let job = |geom: Geometry, quality| Job {
+            source: src.clone(),
+            geom,
+            quality,
+            cells: geom.cells((8, 16)),
+        };
+        let stats = |samples: &[f64]| {
+            let n = samples.len() as f64;
+            let mean = samples.iter().sum::<f64>() / n;
+            let var = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            (mean, var.sqrt())
+        };
+        let time = |f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1000.0
         };
 
-        for (kind, src) in [
-            ("rgb ", Arc::new(DynamicImage::ImageRgb8(raw.to_rgb8()))),
-            ("gray", Arc::new(DynamicImage::ImageLuma8(raw.to_luma8()))),
-        ] {
-            let mut cache = None;
-            let steps = [
-                ("first, fine", 1.0, 300, Quality::Fine),
-                ("pan, cached", 1.0, 400, Quality::Fine),
-                ("zoom, fast", 1.25, 400, Quality::Fast),
-                ("zoom, fine", 1.25, 400, Quality::Fine),
-                ("deep zoom, fast", 3.0, 400, Quality::Fast),
-            ];
-            for (label, zoom, oy, quality) in steps {
-                let geom = geometry(PAGE, VP, FitMode::Width, zoom, (0, oy), None);
-                let cells = geom.cells((8, 16));
-                let job = Job {
-                    source: src.clone(),
-                    geom,
-                    quality,
-                    cells,
-                };
-                let t = Instant::now();
-                let img = compose(&cache, &job);
-                let t_compose = t.elapsed();
-                let t = Instant::now();
-                let p = enc.encode(img, cells, quality);
-                let bytes = match p {
-                    Some(Protocol::Sixel(s)) => s.data.len(),
-                    _ => 0,
-                };
-                let t_encode = t.elapsed();
-                let t = Instant::now();
-                warm(&mut cache, &job);
-                println!(
-                    "{kind} {label:<16} compose {t_compose:>9.2?}  encode {t_encode:>9.2?}  \
-                     {bytes:>8} B  (idle warm {:>9.2?})",
-                    t.elapsed()
-                );
-            }
+        println!(
+            "{kind} page, {}x{} px window, {gray_levels} gray levels, {runs} runs, mean +- sd",
+            VP.0, VP.1
+        );
+        let report = |label: &str, samples: &[f64]| {
+            let (mean, sd) = stats(samples);
+            println!("  {label:<24} {mean:>8.1} ms +- {sd:>6.1} ms");
+        };
+
+        // New page: nothing cached, only the visible region is scaled.
+        let first = job(geom_at(1.0, 0), Quality::Fine);
+        let samples: Vec<f64> = (0..runs)
+            .map(|_| time(&mut || drop(enc.encode(compose(&None, &first), first.cells, first.quality))))
+            .collect();
+        report("new page, settled", &samples);
+        // What a page turn shows first: the same window, nearest-neighbour.
+        let fast = job(geom_at(1.0, 0), Quality::Fast);
+        let samples: Vec<f64> = (0..runs)
+            .map(|_| time(&mut || drop(enc.encode(compose(&None, &fast), fast.cells, fast.quality))))
+            .collect();
+        report("new page, first frame", &samples);
+
+        // Pan: the worker warmed the pre-scaled page while idle.
+        let mut cache = None;
+        warm(&mut cache, &first);
+        let samples: Vec<f64> = (0..runs)
+            .map(|i| {
+                let pan = job(geom_at(1.0, 100 + 40 * i as i64), Quality::Fine);
+                time(&mut || drop(enc.encode(compose(&cache, &pan), pan.cells, pan.quality)))
+            })
+            .collect();
+        report("pan step", &samples);
+        if let Some(Protocol::Sixel(sx)) = enc.encode(compose(&cache, &first), first.cells, first.quality) {
+            println!("  {:<24} {:>8} KiB", "sixel output", sx.data.len() / 1024);
         }
+
+        // Zoom while keys arrive: new scale, region only, Fast quality.
+        let samples: Vec<f64> = (0..runs)
+            .map(|i| {
+                let zoom = job(geom_at(1.25 + 0.05 * i as f32, 400), Quality::Fast);
+                time(&mut || drop(enc.encode(compose(&None, &zoom), zoom.cells, zoom.quality)))
+            })
+            .collect();
+        report("zoom step", &samples);
+
+        // Old path, same window: what every step cost before this encoder.
+        let g = geom_at(1.0, 0);
+        let area = Rect::new(0, 0, first.cells.0, first.cells.1);
+        let samples: Vec<f64> = (0..runs)
+            .map(|_| {
+                time(&mut || {
+                    let k = PAGE.0 as f64 / g.scaled.0 as f64;
+                    let region = src.crop_imm(
+                        0,
+                        0,
+                        (g.win.0 as f64 * k) as u32,
+                        (g.win.1 as f64 * k) as u32,
+                    );
+                    let img = region.resize_exact(g.out.0, g.out.1, FilterType::Triangle);
+                    drop(picker.new_protocol(img, area, Resize::Fit(None)));
+                })
+            })
+            .collect();
+        report("old path (any step)", &samples);
     }
 }
