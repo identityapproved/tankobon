@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
-use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageBuffer, Pixel};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageBuffer};
 use ratatui::layout::Rect;
 use ratatui_image::Resize;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -40,15 +40,6 @@ impl FitMode {
             FitMode::Height => "H",
         }
     }
-}
-
-/// Speed/quality trade-off for one render.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quality {
-    /// While keys are arriving: nearest-neighbour upscale.
-    Fast,
-    /// Once settled: smooth (area-average) upscale.
-    Fine,
 }
 
 /// Where the visible window sits for one view state, all in pixels.
@@ -159,7 +150,6 @@ pub fn is_grayscale(img: &DynamicImage) -> bool {
 pub struct Job {
     pub source: Arc<DynamicImage>,
     pub geom: Geometry,
-    pub quality: Quality,
     pub cells: (u16, u16),
 }
 
@@ -227,16 +217,11 @@ impl Renderer {
 struct Prescaled {
     source: Arc<DynamicImage>,
     size: (u32, u32),
-    quality: Quality,
     image: DynamicImage,
 }
 
 fn worker(picker: Picker, levels: u16, jobs: Receiver<(u64, Job)>, results: Sender<(u64, Rendered)>) {
-    let encoder = Encoder {
-        picker,
-        is_tmux: detect_tmux(&picker),
-        gray_levels: levels,
-    };
+    let mut encoder = Encoder::new(picker, detect_tmux(&picker), levels);
     let mut cache: Option<Prescaled> = None;
     let mut pending: Option<(u64, Job)> = None;
     loop {
@@ -252,7 +237,7 @@ fn worker(picker: Picker, levels: u16, jobs: Receiver<(u64, Job)>, results: Send
         }
         let (id, job) = next;
         let image = compose(&cache, &job);
-        let protocol = encoder.encode(image, job.cells, job.quality);
+        let protocol = encoder.encode(image, job.cells, &job.source);
         let done = Rendered {
             protocol,
             cells: job.cells,
@@ -284,23 +269,58 @@ struct Encoder {
     picker: Picker,
     is_tmux: bool,
     gray_levels: u16,
+    /// Colour palette of the page last encoded; rebuilt when the page changes.
+    palette: Option<(Arc<DynamicImage>, crate::sixel::Palette)>,
 }
 
+/// Pixels sampled per page to build its colour palette.
+const PALETTE_SAMPLES: usize = 250_000;
+
 impl Encoder {
+    fn new(picker: Picker, is_tmux: bool, gray_levels: u16) -> Self {
+        Encoder {
+            picker,
+            is_tmux,
+            gray_levels,
+            palette: None,
+        }
+    }
+
+    fn palette(&mut self, source: &Arc<DynamicImage>) -> &mut crate::sixel::Palette {
+        if !self.palette.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, source)) {
+            let built = match source.as_rgb8() {
+                Some(rgb) => crate::sixel::Palette::new(rgb.as_raw(), 256, PALETTE_SAMPLES),
+                None => crate::sixel::Palette::new(source.to_rgb8().as_raw(), 256, PALETTE_SAMPLES),
+            };
+            self.palette = Some((source.clone(), built));
+        }
+        &mut self.palette.as_mut().expect("palette just set").1
+    }
+
     /// Encode `image` for the terminal. Sixel goes through `crate::sixel`
-    /// (fixed gray ramp or colour cube) instead of ratatui-image, whose
-    /// adaptive-palette Stucki encode takes seconds per frame on slow CPUs.
-    fn encode(&self, image: DynamicImage, cells: (u16, u16), quality: Quality) -> Option<Protocol> {
+    /// (gray ramp, or the palette of `source`, the page `image` was cut
+    /// from) instead of ratatui-image, whose adaptive-palette Stucki encode
+    /// takes seconds per frame on slow CPUs.
+    fn encode(
+        &mut self,
+        image: DynamicImage,
+        cells: (u16, u16),
+        source: &Arc<DynamicImage>,
+    ) -> Option<Protocol> {
         let area = Rect::new(0, 0, cells.0, cells.1);
         if self.picker.protocol_type() != ProtocolType::Sixel {
             return self.picker.new_protocol(image, area, Resize::Fit(None)).ok();
         }
         let (w, h) = (image.width() as usize, image.height() as usize);
-        let gray = |px: &[u8]| crate::sixel::encode_gray(px, w, h, self.gray_levels);
-        let mut data = match (&image, quality) {
-            (DynamicImage::ImageLuma8(g), _) => gray(g.as_raw()),
-            (DynamicImage::ImageRgb8(c), _) => crate::sixel::encode_rgb(c.as_raw(), w, h),
-            (other, _) => crate::sixel::encode_rgb(other.to_rgb8().as_raw(), w, h),
+        let mut data = match &image {
+            DynamicImage::ImageLuma8(g) => {
+                crate::sixel::encode_gray(g.as_raw(), w, h, self.gray_levels)
+            }
+            DynamicImage::ImageRgb8(c) => crate::sixel::encode_rgb(c.as_raw(), w, h, self.palette(source)),
+            other => {
+                let rgb = other.to_rgb8();
+                crate::sixel::encode_rgb(rgb.as_raw(), w, h, self.palette(source))
+            }
         };
         if self.is_tmux {
             // Same passthrough framing ratatui-image applies to its own sixels.
@@ -324,7 +344,7 @@ pub const GRAY_LEVELS: u16 = 32;
 
 fn cache_hit(cache: &Option<Prescaled>, job: &Job) -> bool {
     cache.as_ref().is_some_and(|c| {
-        Arc::ptr_eq(&c.source, &job.source) && c.size == job.geom.pre && c.quality == job.quality
+        Arc::ptr_eq(&c.source, &job.source) && c.size == job.geom.pre
     })
 }
 
@@ -341,12 +361,11 @@ fn warm(cache: &mut Option<Prescaled>, job: &Job) {
     let image = if (src.width(), src.height()) == g.pre {
         (**src).clone()
     } else {
-        resize(src, g.pre, job.quality)
+        resize(src, g.pre)
     };
     *cache = Some(Prescaled {
         source: src.clone(),
         size: g.pre,
-        quality: job.quality,
         image,
     });
 }
@@ -368,47 +387,32 @@ fn compose(cache: &Option<Prescaled>, job: &Job) -> DynamicImage {
     let ry = ((g.off.1 as f64 * ky) as u32).min(h - 1);
     let rw = ((g.win.0 as f64 * kx).ceil() as u32).clamp(1, w - rx);
     let rh = ((g.win.1 as f64 * ky).ceil() as u32).clamp(1, h - ry);
-    resize(&src.crop_imm(rx, ry, rw, rh), g.out, job.quality)
+    resize(&src.crop_imm(rx, ry, rw, rh), g.out)
 }
 
-/// Resize to exactly `size`. image's float resampler is 4-15x slower on
-/// low-end CPUs, so: integer area-average (`thumbnail`, which also keeps
-/// screentones from moire) once settled, and plain nearest-neighbour for the
-/// Fast frame shown while keys are arriving or a page first appears.
-fn resize(img: &DynamicImage, size: (u32, u32), quality: Quality) -> DynamicImage {
+/// Resize to exactly `size` by area average (`crate::resample`): no blocks
+/// when zoomed in, no moire on screentone when scaled down, and fast enough
+/// on low-end CPUs that there is no separate draft quality.
+fn resize(img: &DynamicImage, size: (u32, u32)) -> DynamicImage {
     let (w, h) = (size.0.max(1), size.1.max(1));
     if (img.width(), img.height()) == (w, h) {
         return img.clone();
     }
-    let fast = quality == Quality::Fast;
+    let (sw, sh) = (img.width() as usize, img.height() as usize);
+    let (ow, oh) = (w as usize, h as usize);
     match img {
-        DynamicImage::ImageLuma8(buf) if fast => nearest(buf, w, h).into(),
-        DynamicImage::ImageLuma8(buf) => imageops::thumbnail(buf, w, h).into(),
-        DynamicImage::ImageRgb8(buf) if fast => nearest(buf, w, h).into(),
-        DynamicImage::ImageRgb8(buf) => imageops::thumbnail(buf, w, h).into(),
-        other => img_resize_fallback(other, w, h),
+        DynamicImage::ImageLuma8(buf) => {
+            let px = crate::resample::area::<1>(buf.as_raw(), sw, sh, ow, oh);
+            DynamicImage::ImageLuma8(ImageBuffer::from_raw(w, h, px).expect("area size"))
+        }
+        DynamicImage::ImageRgb8(buf) => {
+            let px = crate::resample::area::<3>(buf.as_raw(), sw, sh, ow, oh);
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, px).expect("area size"))
+        }
+        // Pages are normalized to Luma8/Rgb8 by the loader; anything else
+        // (tests, future formats) takes the slow but general path.
+        other => other.resize_exact(w, h, FilterType::Triangle),
     }
-}
-
-/// Pages are normalized to Luma8/Rgb8 by the loader; anything else (tests,
-/// future formats) takes the slow but general path.
-fn img_resize_fallback(img: &DynamicImage, w: u32, h: u32) -> DynamicImage {
-    img.resize_exact(w, h, FilterType::Triangle)
-}
-
-fn nearest<P: Pixel>(
-    src: &ImageBuffer<P, Vec<P::Subpixel>>,
-    w: u32,
-    h: u32,
-) -> ImageBuffer<P, Vec<P::Subpixel>> {
-    let (sw, sh) = src.dimensions();
-    let xs: Vec<u32> = (0..w)
-        .map(|x| (x as u64 * sw as u64 / w as u64) as u32)
-        .collect();
-    ImageBuffer::from_fn(w, h, |x, y| {
-        let sy = (y as u64 * sh as u64 / h as u64) as u32;
-        *src.get_pixel(xs[x as usize], sy)
-    })
 }
 
 /// Convert a decoded page to the two layouts the renderer is fast on:
@@ -473,7 +477,6 @@ mod tests {
             let job = Job {
                 source: src.clone(),
                 geom,
-                quality: Quality::Fast,
                 cells: geom.cells((8, 16)),
             };
             let img = compose(&cache, &job);
@@ -502,12 +505,8 @@ mod tests {
         let mut picker = Picker::from_fontsize((8, 16));
         picker.set_protocol_type(ProtocolType::Sixel);
         let img = DynamicImage::new_luma8(16, 32);
-        let enc = Encoder {
-            picker,
-            is_tmux: true,
-            gray_levels: GRAY_LEVELS,
-        };
-        let Some(Protocol::Sixel(s)) = enc.encode(img, (2, 2), Quality::Fine) else {
+        let mut enc = Encoder::new(picker, true, GRAY_LEVELS);
+        let Some(Protocol::Sixel(s)) = enc.encode(img.clone(), (2, 2), &Arc::new(img)) else {
             panic!("expected sixel");
         };
         assert!(s.data.starts_with("\x1bPtmux;\x1b\x1b\x1bP"));
@@ -543,16 +542,11 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(GRAY_LEVELS);
-        let enc = Encoder {
-            picker,
-            is_tmux: false,
-            gray_levels,
-        };
+        let mut enc = Encoder::new(picker, false, gray_levels);
         let geom_at = |zoom: f32, oy: i64| geometry(PAGE, VP, FitMode::Width, zoom, (0, oy), None);
-        let job = |geom: Geometry, quality| Job {
+        let job = |geom: Geometry| Job {
             source: src.clone(),
             geom,
-            quality,
             cells: geom.cells((8, 16)),
         };
         let stats = |samples: &[f64]| {
@@ -577,37 +571,31 @@ mod tests {
         };
 
         // New page: nothing cached, only the visible region is scaled.
-        let first = job(geom_at(1.0, 0), Quality::Fine);
+        let first = job(geom_at(1.0, 0));
         let samples: Vec<f64> = (0..runs)
-            .map(|_| time(&mut || drop(enc.encode(compose(&None, &first), first.cells, first.quality))))
+            .map(|_| time(&mut || drop(enc.encode(compose(&None, &first), first.cells, &src))))
             .collect();
-        report("new page, settled", &samples);
-        // What a page turn shows first: the same window, nearest-neighbour.
-        let fast = job(geom_at(1.0, 0), Quality::Fast);
-        let samples: Vec<f64> = (0..runs)
-            .map(|_| time(&mut || drop(enc.encode(compose(&None, &fast), fast.cells, fast.quality))))
-            .collect();
-        report("new page, first frame", &samples);
+        report("new page", &samples);
 
         // Pan: the worker warmed the pre-scaled page while idle.
         let mut cache = None;
         warm(&mut cache, &first);
         let samples: Vec<f64> = (0..runs)
             .map(|i| {
-                let pan = job(geom_at(1.0, 100 + 40 * i as i64), Quality::Fine);
-                time(&mut || drop(enc.encode(compose(&cache, &pan), pan.cells, pan.quality)))
+                let pan = job(geom_at(1.0, 100 + 40 * i as i64));
+                time(&mut || drop(enc.encode(compose(&cache, &pan), pan.cells, &src)))
             })
             .collect();
         report("pan step", &samples);
-        if let Some(Protocol::Sixel(sx)) = enc.encode(compose(&cache, &first), first.cells, first.quality) {
+        if let Some(Protocol::Sixel(sx)) = enc.encode(compose(&cache, &first), first.cells, &src) {
             println!("  {:<24} {:>8} KiB", "sixel output", sx.data.len() / 1024);
         }
 
-        // Zoom while keys arrive: new scale, region only, Fast quality.
+        // Zoom: new scale, nothing cached, only the visible region is scaled.
         let samples: Vec<f64> = (0..runs)
             .map(|i| {
-                let zoom = job(geom_at(1.25 + 0.05 * i as f32, 400), Quality::Fast);
-                time(&mut || drop(enc.encode(compose(&None, &zoom), zoom.cells, zoom.quality)))
+                let zoom = job(geom_at(1.25 + 0.05 * i as f32, 400));
+                time(&mut || drop(enc.encode(compose(&None, &zoom), zoom.cells, &src)))
             })
             .collect();
         report("zoom step", &samples);
@@ -633,3 +621,4 @@ mod tests {
         report("old path (any step)", &samples);
     }
 }
+

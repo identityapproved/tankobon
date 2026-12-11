@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -7,11 +6,8 @@ use ratatui_image::protocol::Protocol;
 
 use crate::config::{self, Config};
 use crate::loader::Loader;
-use crate::render::{self, FitMode, Job, Quality, Rendered, Renderer};
+use crate::render::{self, FitMode, Job, Rendered, Renderer};
 use crate::scan::{self, Entry, EntryKind};
-
-/// Quiet time after the last pan/zoom before the full-quality redraw.
-const FINE_DELAY: Duration = Duration::from_millis(150);
 
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 8.0;
@@ -59,13 +55,6 @@ pub struct App {
     view_off: (i64, i64),
     /// Set when a new render must be submitted next refresh.
     view_dirty: bool,
-    /// Quality for the next submit: Fast while the user pans/zooms.
-    next_quality: Quality,
-    /// When to submit the Fine redraw that follows a Fast one.
-    fine_due: Option<Instant>,
-    /// (page, pre-scaled size) the worker last cached at Fine quality; pans
-    /// over it are crop-only, so they go out Fine straight away.
-    fine_cached: Option<(usize, (u32, u32))>,
     /// True after a lone `g`, so the next `g` (gg) pans to the top.
     pending_g: bool,
     /// Last viewport size in pixels, used to size pan steps and clamp offsets.
@@ -114,9 +103,6 @@ impl App {
             view_zoom: 1.0,
             view_off: (0, 0),
             view_dirty: true,
-            next_quality: Quality::Fine,
-            fine_due: None,
-            fine_cached: None,
             pending_g: false,
             view_vp: (0, 0),
             config,
@@ -149,7 +135,6 @@ impl App {
         loader: &Loader,
         renderer: &mut Renderer,
         inner: Rect,
-        now: Instant,
     ) {
         if self.mode != Mode::View {
             return;
@@ -160,11 +145,7 @@ impl App {
         );
         if vp != self.view_vp {
             self.view_vp = vp;
-            self.mark(Quality::Fine);
-        }
-        if self.fine_due.is_some_and(|due| now >= due) {
-            self.fine_due = None;
-            self.mark(Quality::Fine);
+            self.mark();
         }
         if !self.view_dirty || vp.0 == 0 || vp.1 == 0 {
             return;
@@ -186,25 +167,12 @@ impl App {
         );
         self.view_off = geom.off;
 
-        let cached = geom.prescalable() && self.fine_cached == Some((self.page, geom.pre));
-        let quality = if cached {
-            Quality::Fine
-        } else {
-            self.next_quality
-        };
-        self.fine_due = (quality == Quality::Fast).then(|| now + FINE_DELAY);
-        if quality == Quality::Fine && geom.prescalable() {
-            self.fine_cached = Some((self.page, geom.pre));
-        }
-
         renderer.submit(Job {
             source: source.clone(),
             geom,
-            quality,
             cells: geom.cells(font),
         });
         self.view_dirty = false;
-        self.next_quality = Quality::Fine;
     }
 
     /// Take a finished render; failed encodes keep the previous image.
@@ -217,17 +185,8 @@ impl App {
         }
     }
 
-    /// When the loop must wake for the pending Fine redraw, if any.
-    pub fn fine_due(&self) -> Option<Instant> {
-        self.fine_due
-    }
-
-    /// Request a new render. Fast wins within one frame, since it means the
-    /// user is still moving; the Fine redraw follows once they stop.
-    fn mark(&mut self, quality: Quality) {
-        if !self.view_dirty || quality == Quality::Fast {
-            self.next_quality = quality;
-        }
+    /// Request a new render on the next refresh.
+    fn mark(&mut self) {
         self.view_dirty = true;
     }
 
@@ -310,7 +269,7 @@ impl App {
     /// the real bounds on the next refresh.
     fn pan_vertical_extreme(&mut self, to_bottom: bool) {
         self.view_off.1 = if to_bottom { i64::MAX / 2 } else { 0 };
-        self.mark(Quality::Fast);
+        self.mark();
     }
 
     /// Pan by a tenth of the viewport in the given direction (clamped on refresh).
@@ -319,14 +278,14 @@ impl App {
         let step_y = (self.view_vp.1 / 10).max(1) as i64;
         self.view_off.0 += dx as i64 * step_x;
         self.view_off.1 += dy as i64 * step_y;
-        self.mark(Quality::Fast);
+        self.mark();
     }
 
     fn toggle_fit(&mut self) {
         self.view_fit = self.view_fit.toggle();
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.mark(Quality::Fast);
+        self.mark();
     }
 
     fn zoom_by(&mut self, factor: f32) {
@@ -340,14 +299,14 @@ impl App {
         };
         self.view_off = (remap(self.view_off.0, vw), remap(self.view_off.1, vh));
         self.view_zoom = new_zoom;
-        self.mark(Quality::Fast);
+        self.mark();
     }
 
     /// Reset zoom to fit and recenter; keeps the current fit mode.
     fn reset_view(&mut self) {
         self.view_zoom = 1.0;
         self.view_off = (0, 0);
-        self.mark(Quality::Fast);
+        self.mark();
     }
 
     fn on_key_setup(&mut self, code: KeyCode) {
@@ -411,7 +370,6 @@ impl App {
         self.dir_changed = true;
         // Page indices repeat across directories: forget renders of the old one.
         self.shown = None;
-        self.fine_cached = None;
         self.rescan();
     }
 
@@ -455,6 +413,6 @@ impl App {
     fn goto_page(&mut self, page: usize) {
         self.page = page;
         self.view_off = (0, 0);
-        self.mark(Quality::Fast);
+        self.mark();
     }
 }

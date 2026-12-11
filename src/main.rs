@@ -2,12 +2,13 @@ mod app;
 mod config;
 mod loader;
 mod render;
+mod resample;
 mod scan;
 mod sixel;
 mod ui;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -70,25 +71,17 @@ fn run(
         }
         let size = terminal.size()?;
         let inner = ui::view_image_inner(Rect::new(0, 0, size.width, size.height));
-        app.refresh_view(font, &loader, &mut renderer, inner, Instant::now());
+        app.refresh_view(font, &loader, &mut renderer, inner);
         terminal.draw(|frame| ui::render(frame, &mut app))?;
         schedule_preloads(&app, &mut loader);
 
         // Poll while a decode or render is in flight (their results trigger a
-        // redraw) and until a pending Fine redraw; otherwise block on input.
+        // redraw); otherwise block on input.
         let decoding = app.mode == Mode::View
             && !app.is_empty()
             && loader.get(app.page).is_none()
             && !app.current_failed();
-        let timeout = if decoding || renderer.busy() {
-            Some(POLL_INTERVAL)
-        } else {
-            app.fine_due()
-                .map(|due| due.saturating_duration_since(Instant::now()))
-        };
-        if let Some(timeout) = timeout
-            && !event::poll(timeout)?
-        {
+        if (decoding || renderer.busy()) && !event::poll(POLL_INTERVAL)? {
             continue;
         }
         handle_event(&mut app, event::read()?);

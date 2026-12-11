@@ -1,12 +1,9 @@
 //! Minimal sixel encoder. icy_sixel slows down superlinearly with the
-//! colours in use (32 grays: ~1.2 s per frame on a low-end CPU) and always
-//! builds an adaptive palette; this one quantizes to a fixed palette and is
-//! linear in the pixel count.
+//! colours in use (32 grays: ~1.2 s per frame on a low-end CPU) and builds
+//! its palette per frame; this one uses a gray ramp or one palette per page
+//! and is linear in the pixel count.
 
 use std::fmt::Write;
-
-/// 4x4 Bayer matrix, values 0..16, for ordered dithering.
-const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
 /// Encode 8-bit gray (row-major, `w` x `h`) quantized to `levels` evenly
 /// spaced grays.
@@ -25,41 +22,137 @@ pub fn encode_gray(pixels: &[u8], w: usize, h: usize, levels: u16) -> String {
     encode_indexed(&indices, w, h, &palette)
 }
 
-/// Steps per channel of the colour cube (6^3 = 216 colours).
-const CUBE: usize = 6;
+/// Bits kept per channel when building and looking up a palette.
+const BITS: u32 = 5;
+const SIDE: usize = 1 << BITS;
 
-/// Encode packed RGB (row-major, `w` x `h`) against a fixed 6x6x6 colour
-/// cube with ordered dithering. Cheaper than an adaptive palette and stable
-/// between frames, so pans do not shimmer.
-pub fn encode_rgb(pixels: &[u8], w: usize, h: usize) -> String {
+/// A page's colour palette (median cut, at most 256 entries) plus a lazily
+/// filled lookup from 5-bit RGB to the nearest entry.
+pub struct Palette {
+    colors: Vec<[u8; 3]>,
+    lut: Vec<u16>,
+}
+
+const UNSET: u16 = u16::MAX;
+
+fn bin(r: u8, g: u8, b: u8) -> usize {
+    let s = 8 - BITS;
+    ((r as usize >> s) << (2 * BITS)) | ((g as usize >> s) << BITS) | (b as usize >> s)
+}
+
+fn bin_center(i: usize) -> [u32; 3] {
+    let step = 1u32 << (8 - BITS);
+    let c = |v: usize| (v % SIDE) as u32 * step + step / 2;
+    [c(i >> (2 * BITS)), c(i >> BITS), c(i)]
+}
+
+impl Palette {
+    /// Median-cut palette of up to `max` colours from packed RGB, sampling
+    /// about `samples` pixels. Built from the whole page, so every window of
+    /// it shares one palette and pans do not shift colours.
+    pub fn new(pixels: &[u8], max: usize, samples: usize) -> Self {
+        let n = pixels.len() / 3;
+        let stride = (n / samples.max(1)).max(1);
+        let mut hist = vec![0u32; SIDE * SIDE * SIDE];
+        for p in pixels.as_chunks::<3>().0.iter().step_by(stride) {
+            hist[bin(p[0], p[1], p[2])] += 1;
+        }
+        let mut bins: Vec<(usize, u32)> = hist
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+            .map(|(i, &c)| (i, c))
+            .collect();
+
+        // Boxes are ranges of `bins`; split the one with the most pixels times
+        // widest channel extent at its pixel-weighted median.
+        let mut boxes: Vec<std::ops::Range<usize>> = Vec::new();
+        boxes.push(0..bins.len());
+        while boxes.len() < max.clamp(1, 256) {
+            let extent = |r: &std::ops::Range<usize>, ch: usize| {
+                let it = bins[r.clone()].iter().map(|b| bin_center(b.0)[ch]);
+                it.clone().max().unwrap_or(0) - it.min().unwrap_or(0)
+            };
+            let Some((k, ch)) = boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.len() > 1)
+                .map(|(k, r)| {
+                    let ch = (0..3).max_by_key(|&c| extent(r, c)).unwrap();
+                    let count: u64 = bins[r.clone()].iter().map(|b| b.1 as u64).sum();
+                    (k, ch, count * extent(r, ch) as u64)
+                })
+                .max_by_key(|t| t.2)
+                .map(|t| (t.0, t.1))
+            else {
+                break;
+            };
+            let r = boxes[k].clone();
+            bins[r.clone()].sort_unstable_by_key(|b| bin_center(b.0)[ch]);
+            let total: u64 = bins[r.clone()].iter().map(|b| b.1 as u64).sum();
+            let mut acc = 0u64;
+            let mut cut = r.start + 1;
+            for (i, b) in bins[r.clone()].iter().enumerate() {
+                acc += b.1 as u64;
+                if acc * 2 >= total {
+                    cut = (r.start + i + 1).clamp(r.start + 1, r.end - 1);
+                    break;
+                }
+            }
+            boxes[k] = r.start..cut;
+            boxes.push(cut..r.end);
+        }
+
+        let mut colors: Vec<[u8; 3]> = boxes
+            .iter()
+            .map(|r| {
+                let mut sum = [0u64; 3];
+                let mut count = 0u64;
+                for &(i, c) in &bins[r.clone()] {
+                    let ctr = bin_center(i);
+                    (0..3).for_each(|ch| sum[ch] += ctr[ch] as u64 * c as u64);
+                    count += c as u64;
+                }
+                sum.map(|v| (v / count.max(1)) as u8)
+            })
+            .collect();
+        if colors.is_empty() {
+            colors.push([0, 0, 0]);
+        }
+        Palette {
+            colors,
+            lut: vec![UNSET; SIDE * SIDE * SIDE],
+        }
+    }
+
+    fn index(&mut self, r: u8, g: u8, b: u8) -> u8 {
+        let k = bin(r, g, b);
+        if self.lut[k] == UNSET {
+            let c = bin_center(k).map(|v| v as i32);
+            let d = |p: &[u8; 3]| {
+                let e = |ch: usize| p[ch] as i32 - c[ch];
+                // Rough luma weighting: green errors show most, blue least.
+                3 * e(0) * e(0) + 4 * e(1) * e(1) + 2 * e(2) * e(2)
+            };
+            let best = (0..self.colors.len()).min_by_key(|&i| d(&self.colors[i])).unwrap();
+            self.lut[k] = best as u16;
+        }
+        self.lut[k] as u8
+    }
+}
+
+/// Encode packed RGB (row-major, `w` x `h`) against `palette`, without
+/// dithering: flat areas stay flat instead of showing a pattern.
+pub fn encode_rgb(pixels: &[u8], w: usize, h: usize, palette: &mut Palette) -> String {
     debug_assert_eq!(pixels.len(), w * h * 3);
-    let top = (CUBE - 1) as i32;
-    // Spread one quantization step (255 / top) over the 16 Bayer thresholds;
-    // lut[threshold][value] is the cube level, so no division per pixel.
-    let step = 255 / top;
-    let mut lut = [[0u8; 256]; 16];
-    for (b, row) in lut.iter_mut().enumerate() {
-        let t = (b as i32 * 2 - 15) * step / 32;
-        for (v, slot) in row.iter_mut().enumerate() {
-            *slot = (((v as i32 + t).clamp(0, 255) * top + 127) / 255) as u8;
-        }
-    }
-    let mut indices = vec![0u8; w * h];
-    for (y, (row, out)) in pixels.chunks_exact(w * 3).zip(indices.chunks_exact_mut(w)).enumerate() {
-        let bayer = &BAYER[y & 3];
-        for (x, (p, slot)) in row.as_chunks::<3>().0.iter().zip(out.iter_mut()).enumerate() {
-            let q = &lut[bayer[x & 3] as usize];
-            let (r, g, b) = (q[p[0] as usize], q[p[1] as usize], q[p[2] as usize]);
-            *slot = r * CUBE as u8 * CUBE as u8 + g * CUBE as u8 + b;
-        }
-    }
-    let palette: Vec<[u8; 3]> = (0..CUBE * CUBE * CUBE)
-        .map(|i| {
-            let c = |v: usize| (v * 255 / (CUBE - 1)) as u8;
-            [c(i / (CUBE * CUBE)), c(i / CUBE % CUBE), c(i % CUBE)]
-        })
+    let indices: Vec<u8> = pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| palette.index(p[0], p[1], p[2]))
         .collect();
-    encode_indexed(&indices, w, h, &palette)
+    let colors = palette.colors.clone();
+    encode_indexed(&indices, w, h, &colors)
 }
 
 /// Encode palette `indices` (row-major, `w` x `h`). Each 6-row band is
@@ -264,17 +357,29 @@ mod tests {
     }
 
     #[test]
-    fn rgb_flat_colours_hit_the_cube_exactly() {
+    fn rgb_flat_colours_map_to_themselves() {
         let (w, h) = (16, 8);
-        // Pure red, white, black and a cube-exact blue-green: no dither shift.
-        let colours: [[u8; 3]; 4] = [[255, 0, 0], [255, 255, 255], [0, 0, 0], [0, 102, 153]];
+        let colours: [[u8; 3]; 4] = [[255, 0, 0], [255, 255, 255], [0, 0, 0], [232, 120, 88]];
         let pixels: Vec<u8> = (0..w * h).flat_map(|i| colours[i % 4]).collect();
-        let (img, pal) = decode(&encode_rgb(&pixels, w, h), w, h);
+        let mut palette = Palette::new(&pixels, 256, 10_000);
+        let (img, pal) = decode(&encode_rgb(&pixels, w, h, &mut palette), w, h);
+        let pct = |v: u8| (v as i32 * 100 + 127) / 255;
         for (i, &idx) in img.iter().enumerate() {
-            let [r, g, b] = colours[i % 4];
-            let pct = |v: u8| (v as u32 * 100 + 127) / 255;
-            assert_eq!(pal[idx as usize].1, [pct(r), pct(g), pct(b)], "pixel {i}");
+            let got = pal[idx as usize].1;
+            for ch in 0..3 {
+                // Within one 5-bit bin of the source colour.
+                assert!((got[ch] as i32 - pct(colours[i % 4][ch])).abs() <= 3, "pixel {i}: {got:?}");
+            }
         }
+        // A flat area is one palette entry: no dither pattern.
+        assert!(img.chunks(4).all(|c| c == &img[..4]));
+    }
+
+    #[test]
+    fn palette_caps_at_max() {
+        let pixels: Vec<u8> = (0..300_000u32).flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i >> 5) as u8]).collect();
+        let p = Palette::new(&pixels, 256, 50_000);
+        assert!(p.colors.len() <= 256 && p.colors.len() > 200);
     }
 
     #[test]
