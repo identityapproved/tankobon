@@ -93,7 +93,7 @@ The benchmark has its own command, see Performance.
 
 Sixel is the slow protocol, so tankobon encodes it itself instead of leaving
 it to ratatui-image: black-and-white pages go out as a gray ramp, colour
-pages through a fixed dithered palette. Resize and encode run on a worker
+pages through a palette built once per page. Resize and encode run on a worker
 thread, held keys are coalesced into one render, and the page scaled for the
 current zoom is cached while U are idle, so a pan is just a crop.
 
@@ -115,20 +115,17 @@ In rough order of impact on sixel:
 One render step (compose + encode) on a 1800x1000 px window, page scaled to
 1600x2400 and fit to width. Mean and standard deviation of 10 runs, version
 0.1.0. "Old path" is the pre-worker pipeline: crop, Triangle resize and
-ratatui-image's sixel encode, the same for every step. "First frame" is
-what a page turn shows at once (nearest-neighbour); "settled" is the sharp
-frame that replaces it 150 ms after the last key. Terminal draw time is not
-included.
+ratatui-image's sixel encode, the same for every step. Terminal draw time is
+not included.
 
 <table>
   <thead>
     <tr>
       <th colspan=2 rowspan=2/>
-      <th colspan=5> Step </th>
+      <th colspan=4> Step </th>
     </tr>
     <tr>
-      <th> first frame </th>
-      <th> settled </th>
+      <th> new page </th>
       <th> pan </th>
       <th> zoom </th>
       <th> old path </th>
@@ -138,19 +135,17 @@ included.
     <tr>
       <th rowspan=2> Pentium N3540 <br> 4 cores, 2.16 GHz </th>
       <th> gray page </th>
-      <td align=right> 93ms ± 9ms </td>
-      <td align=right> 174ms ± 13ms </td>
-      <td align=right> 58ms ± 2ms </td>
-      <td align=right> 96ms ± 11ms </td>
-      <td align=right> 1770ms ± 75ms </td>
+      <td align=right> 87ms ± 4ms </td>
+      <td align=right> 60ms ± 2ms </td>
+      <td align=right> 83ms ± 3ms </td>
+      <td align=right> 1553ms ± 50ms </td>
     </tr>
     <tr>
       <th> colour page </th>
-      <td align=right> 102ms ± 1ms </td>
-      <td align=right> 312ms ± 14ms </td>
-      <td align=right> 72ms ± 10ms </td>
-      <td align=right> 101ms ± 11ms </td>
-      <td align=right> 10805ms ± 1102ms </td>
+      <td align=right> 149ms ± 13ms </td>
+      <td align=right> 72ms ± 3ms </td>
+      <td align=right> 110ms ± 7ms </td>
+      <td align=right> 10338ms ± 711ms </td>
     </tr>
   </tbody>
 </table>
