@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -213,23 +213,29 @@ impl App {
     /// Dispatch a key press to the handler for the current mode.
     pub fn on_key(&mut self, key: KeyEvent) {
         match self.mode {
-            Mode::Browse => self.on_key_browse(key.code),
+            Mode::Browse | Mode::Setup => self.on_key_list(key.code),
             Mode::View => self.on_key_view(key.code),
-            Mode::Setup => self.on_key_setup(key.code),
         }
     }
 
-    fn on_key_browse(&mut self, code: KeyCode) {
+    /// Browse and Setup share list keys; Setup opens only directories and
+    /// adds `s` to save the library.
+    fn on_key_list(&mut self, code: KeyCode) {
+        let setup = self.mode == Mode::Setup;
         match code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('q' | 'Q') => self.quit = true,
             KeyCode::Char('j') | KeyCode::Down => self.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
             KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.len().saturating_sub(1);
             }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right if setup => {
+                self.enter_selected_dir();
+            }
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.activate_selected(),
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.go_parent(),
+            KeyCode::Char('s') if setup => self.set_library_here(),
             _ => {}
         }
     }
@@ -241,7 +247,7 @@ impl App {
         match code {
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Browse,
-            KeyCode::Char('n') | KeyCode::Char(' ') => self.page_next(),
+            KeyCode::Char('n' | ' ') => self.page_next(),
             KeyCode::Char('p') => self.page_prev(),
             KeyCode::Home => self.goto_page(0),
             KeyCode::End => self.goto_page(self.images.len().saturating_sub(1)),
@@ -258,8 +264,8 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.pan(0, -1),
             KeyCode::Char('j') | KeyCode::Down => self.pan(0, 1),
             KeyCode::Char('f') => self.toggle_fit(),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_by(ZOOM_STEP),
-            KeyCode::Char('-') | KeyCode::Char('_') => self.zoom_by(1.0 / ZOOM_STEP),
+            KeyCode::Char('+' | '=') => self.zoom_by(ZOOM_STEP),
+            KeyCode::Char('-' | '_') => self.zoom_by(1.0 / ZOOM_STEP),
             KeyCode::Char('0') => self.reset_view(),
             _ => {}
         }
@@ -309,22 +315,6 @@ impl App {
         self.mark();
     }
 
-    fn on_key_setup(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
-            KeyCode::Char('j') | KeyCode::Down => self.select_next(),
-            KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
-            KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
-            KeyCode::Char('G') | KeyCode::End => {
-                self.selected = self.len().saturating_sub(1);
-            }
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.enter_selected_dir(),
-            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.go_parent(),
-            KeyCode::Char('s') => self.set_library_here(),
-            _ => {}
-        }
-    }
-
     fn select_next(&mut self) {
         if self.selected + 1 < self.len() {
             self.selected += 1;
@@ -357,11 +347,12 @@ impl App {
 
     /// Setup: enter a subdirectory only (images are not openable here).
     fn enter_selected_dir(&mut self) {
-        if let Some(entry) = self.entries.get(self.selected)
-            && entry.kind == EntryKind::Dir
+        if self
+            .entries
+            .get(self.selected)
+            .is_some_and(|e| e.kind == EntryKind::Dir)
         {
-            let path = entry.path.clone();
-            self.enter_dir(path);
+            self.activate_selected();
         }
     }
 
@@ -379,8 +370,7 @@ impl App {
         if self.mode == Mode::Browse && self.library_root.as_deref() == Some(self.cwd.as_path()) {
             return;
         }
-        if let Some(parent) = self.cwd.parent() {
-            let parent = parent.to_path_buf();
+        if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
             self.enter_dir(parent);
         }
     }
@@ -414,5 +404,81 @@ impl App {
         self.page = page;
         self.view_off = (0, 0);
         self.mark();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyModifiers;
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn browse_keys() {
+        let root = scan::tests::tree("browse", &["a/inner", "b"], &["1.png", "2.png"]);
+        let mut app = App::browse(root.clone(), Config::default());
+        assert_eq!(app.len(), 4);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.selected, 3);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, 3);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Browse, root.clone()));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.cwd, root.join("a"));
+        assert!(app.take_dir_changed());
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.cwd, root);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.cwd, root, "library root bounds Browse");
+
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!((app.mode, app.page), (Mode::View, 1));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.page, 0);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(!app.quit);
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_keys() {
+        let root = scan::tests::tree("setup", &["a"], &["1.png"]);
+        let mut app = App::setup(root.clone(), Config::default());
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            (app.mode, app.cwd.clone()),
+            (Mode::Setup, root.clone()),
+            "images do not open"
+        );
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.cwd, root.join("a"));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.cwd,
+            root.parent().unwrap(),
+            "Setup roams above its start"
+        );
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
