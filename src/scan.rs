@@ -93,9 +93,9 @@ pub fn scan_dir(dir: &Path) -> Listing {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+pub(crate) mod fixture {
     use std::fs;
+    use std::path::PathBuf;
 
     /// Fresh directory under the system temp dir holding `dirs` and empty
     /// `files`.
@@ -110,6 +110,13 @@ pub(crate) mod tests {
         }
         root
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::tree;
+    use super::*;
+    use std::fs;
 
     #[test]
     fn scan_sorts_naturally_skips_hidden_and_non_images() {

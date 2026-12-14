@@ -5,8 +5,9 @@ use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 
 use crate::config::{self, Config};
+use crate::geometry::{self, FitMode};
 use crate::loader::Loader;
-use crate::render::{self, FitMode, Job, Rendered, Renderer};
+use crate::render::{Job, Rendered, Renderer};
 use crate::scan::{self, Entry, EntryKind};
 
 const ZOOM_MIN: f32 = 0.25;
@@ -157,7 +158,7 @@ impl App {
         };
         self.view_failed = false;
 
-        let geom = render::geometry(
+        let geom = geometry::geometry(
             (source.width(), source.height()),
             vp,
             self.view_fit,
@@ -418,7 +419,7 @@ mod tests {
 
     #[test]
     fn browse_keys() {
-        let root = scan::tests::tree("browse", &["a/inner", "b"], &["1.png", "2.png"]);
+        let root = scan::fixture::tree("browse", &["a/inner", "b"], &["1.png", "2.png"]);
         let mut app = App::browse(root.clone(), Config::default());
         assert_eq!(app.len(), 4);
         press(&mut app, KeyCode::Char('k'));
@@ -457,7 +458,7 @@ mod tests {
 
     #[test]
     fn setup_keys() {
-        let root = scan::tests::tree("setup", &["a"], &["1.png"]);
+        let root = scan::fixture::tree("setup", &["a"], &["1.png"]);
         let mut app = App::setup(root.clone(), Config::default());
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.selected, 1);

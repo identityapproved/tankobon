@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod geometry;
 mod loader;
 mod render;
 mod resample;
