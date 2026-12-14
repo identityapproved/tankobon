@@ -8,7 +8,7 @@ use ratatui::{
 use ratatui_image::Image;
 
 use crate::app::{App, Mode};
-use crate::scan::{Entry, EntryKind};
+use crate::scan::{self, Entry, EntryKind};
 
 /// Split the screen into the body area and the one-line status bar.
 fn split(area: Rect) -> (Rect, Rect) {
@@ -42,7 +42,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
     let items: Vec<ListItem> = app.entries.iter().map(list_item).collect();
 
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title.to_string()))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
 
@@ -55,11 +55,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
 }
 
 fn list_item(entry: &Entry) -> ListItem<'static> {
-    let name = entry
-        .path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("<?>");
+    let name = scan::file_name(&entry.path).unwrap_or("<?>");
     match entry.kind {
         EntryKind::Dir => ListItem::new(format!("{name}/"))
             .style(Style::default().fg(Color::Cyan)),
