@@ -42,9 +42,7 @@ fn main() -> std::io::Result<()> {
 
 /// Best-effort home directory for the first-run picker, falling back to cwd.
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 fn run(

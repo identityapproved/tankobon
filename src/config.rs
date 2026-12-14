@@ -43,10 +43,10 @@ fn config_path() -> PathBuf {
 /// Load the config. A missing or unparseable file yields the default, so
 /// startup never fails on a bad config.
 pub fn load() -> Config {
-    match fs::read_to_string(config_path()) {
-        Ok(text) => toml::from_str(&text).unwrap_or_default(),
-        Err(_) => Config::default(),
-    }
+    fs::read_to_string(config_path())
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// Write the config to disk, creating the config directory if needed.

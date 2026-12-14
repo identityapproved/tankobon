@@ -1,4 +1,4 @@
-//! Minimal sixel encoder. icy_sixel slows down superlinearly with the
+//! Minimal sixel encoder. `icy_sixel` slows down superlinearly with the
 //! colours in use (32 grays: ~1.2 s per frame on a low-end CPU) and builds
 //! its palette per frame; this one uses a gray ramp or one palette per page
 //! and is linear in the pixel count.
@@ -11,10 +11,7 @@ pub fn encode_gray(pixels: &[u8], w: usize, h: usize, levels: u16) -> String {
     let levels = levels.clamp(2, 256) as usize;
     let top = levels - 1;
     debug_assert_eq!(pixels.len(), w * h);
-    let mut lut = [0u8; 256];
-    for (v, slot) in lut.iter_mut().enumerate() {
-        *slot = ((v * top + 127) / 255) as u8;
-    }
+    let lut: [u8; 256] = std::array::from_fn(|v| ((v * top + 127) / 255) as u8);
     let indices: Vec<u8> = pixels.iter().map(|&v| lut[v as usize]).collect();
     let palette: Vec<[u8; 3]> = (0..levels)
         .map(|i| [(i * 255 / top) as u8; 3])
@@ -151,8 +148,7 @@ pub fn encode_rgb(pixels: &[u8], w: usize, h: usize, palette: &mut Palette) -> S
         .iter()
         .map(|p| palette.index(p[0], p[1], p[2]))
         .collect();
-    let colors = palette.colors.clone();
-    encode_indexed(&indices, w, h, &colors)
+    encode_indexed(&indices, w, h, &palette.colors)
 }
 
 /// Encode palette `indices` (row-major, `w` x `h`). Each 6-row band is

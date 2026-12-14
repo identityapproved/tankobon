@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageBuffer};
+use image::{DynamicImage, ImageBuffer, RgbImage};
 use ratatui::layout::Rect;
 use ratatui_image::Resize;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -132,10 +133,7 @@ pub fn is_grayscale(img: &DynamicImage) -> bool {
     if !img.color().has_color() {
         return true;
     }
-    let rgb = match img.as_rgb8() {
-        Some(rgb) => std::borrow::Cow::Borrowed(rgb),
-        None => std::borrow::Cow::Owned(img.to_rgb8()),
-    };
+    let rgb = rgb8(img);
     let (w, h) = rgb.dimensions();
     let (sx, sy) = ((w / SAMPLES_PER_AXIS).max(1), (h / SAMPLES_PER_AXIS).max(1));
     (0..h).step_by(sy as usize).all(|y| {
@@ -144,6 +142,12 @@ pub fn is_grayscale(img: &DynamicImage) -> bool {
             (r - g).abs() <= TOLERANCE && (g - b).abs() <= TOLERANCE
         })
     })
+}
+
+/// `img` as RGB8, borrowed when it already is.
+fn rgb8(img: &DynamicImage) -> Cow<'_, RgbImage> {
+    img.as_rgb8()
+        .map_or_else(|| Cow::Owned(img.to_rgb8()), Cow::Borrowed)
 }
 
 /// One render request: produce the encoded window for `geom` of `source`.
@@ -224,19 +228,12 @@ fn worker(picker: Picker, levels: u16, jobs: Receiver<(u64, Job)>, results: Send
     let mut encoder = Encoder::new(picker, detect_tmux(&picker), levels);
     let mut cache: Option<Prescaled> = None;
     let mut pending: Option<(u64, Job)> = None;
-    loop {
-        let mut next = match pending.take() {
-            Some(job) => job,
-            None => match jobs.recv() {
-                Ok(job) => job,
-                Err(_) => break,
-            },
-        };
+    while let Some(mut next) = pending.take().or_else(|| jobs.recv().ok()) {
         while let Ok(newer) = jobs.try_recv() {
             next = newer;
         }
         let (id, job) = next;
-        let image = compose(&cache, &job);
+        let image = compose(cache.as_ref(), &job);
         let protocol = encoder.encode(image, job.cells, &job.source);
         let done = Rendered {
             protocol,
@@ -288,10 +285,7 @@ impl Encoder {
 
     fn palette(&mut self, source: &Arc<DynamicImage>) -> &mut crate::sixel::Palette {
         if !self.palette.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, source)) {
-            let built = match source.as_rgb8() {
-                Some(rgb) => crate::sixel::Palette::new(rgb.as_raw(), 256, PALETTE_SAMPLES),
-                None => crate::sixel::Palette::new(source.to_rgb8().as_raw(), 256, PALETTE_SAMPLES),
-            };
+            let built = crate::sixel::Palette::new(rgb8(source).as_raw(), 256, PALETTE_SAMPLES);
             self.palette = Some((source.clone(), built));
         }
         &mut self.palette.as_mut().expect("palette just set").1
@@ -316,11 +310,7 @@ impl Encoder {
             DynamicImage::ImageLuma8(g) => {
                 crate::sixel::encode_gray(g.as_raw(), w, h, self.gray_levels)
             }
-            DynamicImage::ImageRgb8(c) => crate::sixel::encode_rgb(c.as_raw(), w, h, self.palette(source)),
-            other => {
-                let rgb = other.to_rgb8();
-                crate::sixel::encode_rgb(rgb.as_raw(), w, h, self.palette(source))
-            }
+            other => crate::sixel::encode_rgb(rgb8(other).as_raw(), w, h, self.palette(source)),
         };
         if self.is_tmux {
             // Same passthrough framing ratatui-image applies to its own sixels.
@@ -342,17 +332,18 @@ impl Encoder {
 /// encode time and output size grow with the levels in use.
 pub const GRAY_LEVELS: u16 = 32;
 
-fn cache_hit(cache: &Option<Prescaled>, job: &Job) -> bool {
-    cache.as_ref().is_some_and(|c| {
-        Arc::ptr_eq(&c.source, &job.source) && c.size == job.geom.pre
-    })
+impl Prescaled {
+    /// Whether this is `job`'s page at `job`'s pre-scaled size.
+    fn serves(&self, job: &Job) -> bool {
+        Arc::ptr_eq(&self.source, &job.source) && self.size == job.geom.pre
+    }
 }
 
 /// Fill the pre-scaled page cache for `job` if panning over it is possible
 /// and it is not cached yet.
 fn warm(cache: &mut Option<Prescaled>, job: &Job) {
     let g = &job.geom;
-    if !g.prescalable() || g.pre == g.out || cache_hit(cache, job) {
+    if !g.prescalable() || g.pre == g.out || cache.as_ref().is_some_and(|c| c.serves(job)) {
         return;
     }
     // Drop the old page first so two big buffers never coexist.
@@ -372,21 +363,23 @@ fn warm(cache: &mut Option<Prescaled>, job: &Job) {
 
 /// Build the exact `out`-sized window for `job`: a crop of the cached
 /// pre-scaled page when there is one, else only the visible region scaled.
-fn compose(cache: &Option<Prescaled>, job: &Job) -> DynamicImage {
+fn compose(cache: Option<&Prescaled>, job: &Job) -> DynamicImage {
     let g = &job.geom;
     let src = &job.source;
-    if let Some(c) = cache.as_ref().filter(|_| cache_hit(cache, job)) {
+    if let Some(c) = cache.filter(|c| c.serves(job)) {
         return c.image.crop_imm(g.pre_off.0, g.pre_off.1, g.out.0, g.out.1);
     }
 
     // Map the window back to source pixels and scale only that region.
-    let (w, h) = (src.width().max(1), src.height().max(1));
-    let kx = w as f64 / g.scaled.0 as f64;
-    let ky = h as f64 / g.scaled.1 as f64;
-    let rx = ((g.off.0 as f64 * kx) as u32).min(w - 1);
-    let ry = ((g.off.1 as f64 * ky) as u32).min(h - 1);
-    let rw = ((g.win.0 as f64 * kx).ceil() as u32).clamp(1, w - rx);
-    let rh = ((g.win.1 as f64 * ky).ceil() as u32).clamp(1, h - ry);
+    // Per axis: (start, length) in source pixels.
+    let region = |n: u32, scaled: u32, off: i64, win: u32| {
+        let n = n.max(1);
+        let k = n as f64 / scaled as f64;
+        let start = ((off as f64 * k) as u32).min(n - 1);
+        (start, ((win as f64 * k).ceil() as u32).clamp(1, n - start))
+    };
+    let (rx, rw) = region(src.width(), g.scaled.0, g.off.0, g.win.0);
+    let (ry, rh) = region(src.height(), g.scaled.1, g.off.1, g.win.1);
     resize(&src.crop_imm(rx, ry, rw, rh), g.out)
 }
 
@@ -479,10 +472,10 @@ mod tests {
                 geom,
                 cells: geom.cells((8, 16)),
             };
-            let img = compose(&cache, &job);
+            let img = compose(cache.as_ref(), &job);
             assert_eq!((img.width(), img.height()), geom.out, "zoom {zoom}");
             warm(&mut cache, &job);
-            let img = compose(&cache, &job);
+            let img = compose(cache.as_ref(), &job);
             assert_eq!((img.width(), img.height()), geom.out, "zoom {zoom}, warm");
         }
     }
@@ -521,7 +514,7 @@ mod tests {
     /// --ignored --nocapture`; `TANKOBON_BENCH_RUNS` sets the run count and
     /// `TANKOBON_BENCH_GRAY_LEVELS` the sixel gray levels.
     #[test]
-    #[ignore]
+    #[ignore = "benchmark: needs TANKOBON_BENCH_IMG and a release build"]
     fn bench_pan() {
         use std::time::Instant;
 
@@ -573,7 +566,7 @@ mod tests {
         // New page: nothing cached, only the visible region is scaled.
         let first = job(geom_at(1.0, 0));
         let samples: Vec<f64> = (0..runs)
-            .map(|_| time(&mut || drop(enc.encode(compose(&None, &first), first.cells, &src))))
+            .map(|_| time(&mut || drop(enc.encode(compose(None, &first), first.cells, &src))))
             .collect();
         report("new page", &samples);
 
@@ -583,11 +576,13 @@ mod tests {
         let samples: Vec<f64> = (0..runs)
             .map(|i| {
                 let pan = job(geom_at(1.0, 100 + 40 * i as i64));
-                time(&mut || drop(enc.encode(compose(&cache, &pan), pan.cells, &src)))
+                time(&mut || drop(enc.encode(compose(cache.as_ref(), &pan), pan.cells, &src)))
             })
             .collect();
         report("pan step", &samples);
-        if let Some(Protocol::Sixel(sx)) = enc.encode(compose(&cache, &first), first.cells, &src) {
+        if let Some(Protocol::Sixel(sx)) =
+            enc.encode(compose(cache.as_ref(), &first), first.cells, &src)
+        {
             println!("  {:<24} {:>8} KiB", "sixel output", sx.data.len() / 1024);
         }
 
@@ -595,7 +590,7 @@ mod tests {
         let samples: Vec<f64> = (0..runs)
             .map(|i| {
                 let zoom = job(geom_at(1.25 + 0.05 * i as f32, 400));
-                time(&mut || drop(enc.encode(compose(&None, &zoom), zoom.cells, &src)))
+                time(&mut || drop(enc.encode(compose(None, &zoom), zoom.cells, &src)))
             })
             .collect();
         report("zoom step", &samples);
@@ -621,4 +616,3 @@ mod tests {
         report("old path (any step)", &samples);
     }
 }
-
