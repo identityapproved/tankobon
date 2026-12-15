@@ -33,7 +33,14 @@ tankobon
 
 On first run it opens a picker at `$HOME`: move to your library directory
 and press `s` to save it. After that it starts on the dashboard, where `b`
-opens the library. Open, Recent and Options are greyed out as "soon".
+opens the library. Open and Options are greyed out as "soon".
+
+It remembers the last page of every folder U read: `c` continues the
+newest one, the dashboard lists the last five (`1`-`5` open them), `r`
+shows the whole history, and opening a folder U read before jumps back to
+its page. Folders show `p.12/40` or `done` in the list. The history lives
+in `$XDG_STATE_HOME/tankobon/history.toml` (default
+`~/.local/state/tankobon/history.toml`).
 
 A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 `webp`, `gif`, `bmp`). Pages sort naturally, so `page2` comes before
@@ -43,7 +50,9 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 
 | Mode | Keys |
 | --- | --- |
-| Dashboard | `j`/`k` move, `Enter`/`l` open, `b` library, `q`/`Q` quit |
+| Dashboard | `j`/`k` move, `Enter`/`l` open, `c` continue, `b` library |
+| | `r` recent, `1`-`5` open a recent read, `q`/`Q` quit |
+| Recent | `j`/`k` move, `Enter`/`l` open, `q`/`Esc` dashboard, `Q` quit |
 | Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up |
 | | `q`/`Esc` dashboard, `Q` quit |
 | Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library |

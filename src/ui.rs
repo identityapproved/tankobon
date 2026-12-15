@@ -2,12 +2,12 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 use ratatui_image::Image;
 
-use crate::app::{App, MENU, Mode};
+use crate::app::{App, DASHBOARD_RECENT, MENU, Mode};
 use crate::scan::{self, Entry, EntryKind};
 
 /// Dashboard title art, largest first; the first that fits is drawn verbatim.
@@ -37,6 +37,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Dashboard => render_dashboard(frame, app, body),
         Mode::Browse => render_list(frame, app, body, " tankobon "),
         Mode::Setup => render_list(frame, app, body, " pick library "),
+        Mode::Recent => render_recent(frame, app, body),
         Mode::View => render_view(frame, app, body),
     }
 
@@ -48,7 +49,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 /// title, so it is never cut or wrapped.
 fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     let menu_h = cells(MENU.len());
-    let recent_h = 2;
+    let reads = &app.history.reads()[..app.history.reads().len().min(DASHBOARD_RECENT)];
+    let recent_h = 1 + cells(reads.len().max(1));
     let fits = |art: &[&str], w: u16| {
         area.width >= w && area.height >= cells(art.len()) + menu_h + recent_h + 2
     };
@@ -86,10 +88,10 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|m| {
             let text = format!("{}  {}", m.key, m.label);
-            if m.enabled {
-                ListItem::new(text)
-            } else {
-                ListItem::new(format!("{text}  soon")).style(Style::default().fg(Color::DarkGray))
+            match (app.menu_enabled(m), m.enabled) {
+                (true, _) => ListItem::new(text),
+                (false, true) => ListItem::new(text).style(dim()),
+                (false, false) => ListItem::new(format!("{text}  soon")).style(dim()),
             }
         })
         .collect();
@@ -97,16 +99,27 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
     let mut state = ListState::default().with_selected(Some(app.menu));
-    frame.render_stateful_widget(list, center_rect(menu, (MENU_W, menu_h)), &mut state);
+    let menu = center_rect(menu, (MENU_W, menu_h));
+    frame.render_stateful_widget(list, menu, &mut state);
 
-    let recent_text = vec![
-        Line::raw("Recent").style(Style::default().add_modifier(Modifier::BOLD)),
-        Line::raw("nothing yet").style(Style::default().fg(Color::DarkGray)),
-    ];
-    frame.render_widget(
-        Paragraph::new(recent_text),
-        center_rect(recent, (MENU_W, recent_h)),
-    );
+    let mut recent_text =
+        vec![Line::raw("Recent").style(Style::default().add_modifier(Modifier::BOLD))];
+    if reads.is_empty() {
+        recent_text.push(Line::raw("nothing yet").style(dim()));
+    }
+    for (i, read) in reads.iter().enumerate() {
+        recent_text.push(Line::from(vec![
+            Span::raw(format!("{}  {}  ", i + 1, dir_name(&read.dir))),
+            Span::styled(read.mark(), dim()),
+        ]));
+    }
+    // Left-aligned with the menu, wider so folder names fit.
+    let recent = Rect {
+        x: menu.x,
+        width: RECENT_W.min(recent.right().saturating_sub(menu.x)),
+        ..recent
+    };
+    frame.render_widget(Paragraph::new(recent_text), recent);
 }
 
 /// A count as terminal cells, saturating instead of wrapping.
@@ -114,13 +127,47 @@ fn cells(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-/// Width of the dashboard menu and recent column.
+/// Width of the dashboard menu column.
 const MENU_W: u16 = 24;
+
+/// Width of the dashboard recent column.
+const RECENT_W: u16 = 48;
+
+/// Style for marks, hints and entries that cannot be picked.
+fn dim() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+/// Folder name for display.
+fn dir_name(dir: &std::path::Path) -> &str {
+    scan::file_name(dir).unwrap_or("<?>")
+}
+
+/// Full reading history, newest first, with each folder's progress.
+fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = app
+        .history
+        .reads()
+        .iter()
+        .map(|read| {
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{}  ", dir_name(&read.dir))),
+                Span::styled(read.mark(), dim()),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(" recent "))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.recent));
+    frame.render_stateful_widget(list, area, &mut state);
+}
 
 /// Shared directory listing used by both Browse and Setup: directories (with a
 /// trailing `/` and dimmed) above images.
 fn render_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
-    let items: Vec<ListItem> = app.entries.iter().map(list_item).collect();
+    let items: Vec<ListItem> = app.entries.iter().map(|e| list_item(app, e)).collect();
 
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
@@ -135,11 +182,19 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn list_item(entry: &Entry) -> ListItem<'static> {
+fn list_item(app: &App, entry: &Entry) -> ListItem<'static> {
     let name = scan::file_name(&entry.path).unwrap_or("<?>");
     match entry.kind {
-        EntryKind::Dir => ListItem::new(format!("{name}/"))
-            .style(Style::default().fg(Color::Cyan)),
+        EntryKind::Dir => {
+            let mut spans = vec![Span::styled(
+                format!("{name}/"),
+                Style::default().fg(Color::Cyan),
+            )];
+            if let Some(read) = app.history.get(&entry.path) {
+                spans.push(Span::styled(format!("  {}", read.mark()), dim()));
+            }
+            ListItem::new(Line::from(spans))
+        }
         EntryKind::Image => ListItem::new(name.to_string()),
     }
 }
@@ -181,7 +236,14 @@ fn center_rect(area: Rect, cells: (u16, u16)) -> Rect {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     let status = match app.mode {
-        Mode::Dashboard => " HOME  [j/k move, Enter open, b library, Q quit]".to_string(),
+        Mode::Dashboard => {
+            " HOME  [j/k move, Enter open, c continue, b library, r recent, 1-5 recent, Q quit]"
+                .to_string()
+        }
+        Mode::Recent => format!(
+            " RECENT  {} read(s)  [j/k move, Enter open, q home, Q quit]",
+            app.history.reads().len(),
+        ),
         Mode::Browse => format!(
             " BROWSE  {}  {} item(s)  [j/k move, Enter open, h up, q home, Q quit]",
             app.cwd.display(),
@@ -210,12 +272,18 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::history::History;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn screen(w: u16, h: u16) -> String {
-        let mut app = App::home(std::env::temp_dir(), Config::default());
+        let mut app = App::home(std::env::temp_dir(), Config::default(), History::default());
+        draw(&mut app, w, h)
+    }
+
+    fn draw(app: &mut App, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| render(f, &mut app)).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
         let buf = term.backend().buffer();
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
@@ -250,5 +318,37 @@ mod tests {
         let gap = |s: &str| row(s, "nothing yet") - row(s, "q  Quit");
         let tall = screen(100, 50);
         assert!(gap(&tall) > gap(&big), "{tall}");
+    }
+
+    #[test]
+    fn recent_rows_and_read_marks() {
+        let root = crate::scan::fixture::tree("ui-recent", &["Vol 01", "Vol 02"], &[]);
+        let mut history = History::default();
+        history.record(&root.join("Vol 01"), 11, 40);
+        history.record(&root.join("Vol 02"), 39, 40);
+        let mut app = App::home(root.clone(), Config::default(), history);
+
+        let home = draw(&mut app, 100, 40);
+        assert!(
+            home.contains("1  Vol 02  done") && home.contains("2  Vol 01  p.12/40"),
+            "{home}"
+        );
+        assert!(home.contains("> c  Continue"), "{home}");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        let browse = draw(&mut app, 60, 10);
+        assert!(
+            browse.contains("Vol 01/  p.12/40") && browse.contains("Vol 02/  done"),
+            "{browse}"
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let recent = draw(&mut app, 60, 10);
+        assert!(
+            recent.contains("> Vol 02  done") && recent.contains("RECENT  2 read(s)"),
+            "{recent}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

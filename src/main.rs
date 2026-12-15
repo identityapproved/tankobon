@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod geometry;
+mod history;
 mod loader;
 mod render;
 mod resample;
@@ -28,9 +29,10 @@ fn main() -> std::io::Result<()> {
     // first-run picker rooted at $HOME so the user can choose and save one.
     let cfg = config::load();
     let gray_levels = cfg.sixel_gray_levels;
+    let history = history::History::load();
     let app = match cfg.library.clone() {
-        Some(library) => App::home(library, cfg),
-        None => App::setup(home_dir(), cfg),
+        Some(library) => App::home(library, cfg, history),
+        None => App::setup(home_dir(), cfg, history),
     };
 
     // ratatui::init() enables raw mode + alternate screen and installs a
@@ -92,6 +94,7 @@ fn run(
             drained += 1;
         }
     }
+    let _ = app.history.save();
     Ok(())
 }
 
