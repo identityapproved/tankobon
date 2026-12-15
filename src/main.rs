@@ -29,7 +29,7 @@ fn main() -> std::io::Result<()> {
     let cfg = config::load();
     let gray_levels = cfg.sixel_gray_levels;
     let app = match cfg.library.clone() {
-        Some(library) => App::browse(library, cfg),
+        Some(library) => App::home(library, cfg),
         None => App::setup(home_dir(), cfg),
     };
 

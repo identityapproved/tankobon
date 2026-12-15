@@ -17,12 +17,51 @@ const ZOOM_STEP: f32 = 1.25;
 /// Which screen the app is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// Home screen: title art, menu, recent reads.
+    Dashboard,
     /// Library file browser: subdirectories and pages of the current directory.
     Browse,
     /// A single page, shown full-screen.
     View,
     /// First-run picker: free filesystem navigation to choose the library root.
     Setup,
+}
+
+/// What a dashboard menu entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Library,
+    Open,
+    Recent,
+    Options,
+    Quit,
+}
+
+/// One dashboard menu row; the UI draws from the same table.
+pub struct MenuItem {
+    pub action: Action,
+    pub key: char,
+    pub label: &'static str,
+    pub enabled: bool,
+}
+
+pub const MENU: &[MenuItem] = &[
+    MenuItem::new(Action::Library, 'b', "Library", true),
+    MenuItem::new(Action::Open, 'o', "Open", false),
+    MenuItem::new(Action::Recent, 'r', "Recent", false),
+    MenuItem::new(Action::Options, 's', "Options", false),
+    MenuItem::new(Action::Quit, 'q', "Quit", true),
+];
+
+impl MenuItem {
+    const fn new(action: Action, key: char, label: &'static str, enabled: bool) -> Self {
+        Self {
+            action,
+            key,
+            label,
+            enabled,
+        }
+    }
 }
 
 /// An encoded page window ready to draw.
@@ -43,6 +82,8 @@ pub struct App {
     /// Just the image paths of `cwd`, indexed by `page` in View.
     pub images: Vec<PathBuf>,
     pub selected: usize,
+    /// Selected row of `MENU` on the dashboard.
+    pub menu: usize,
     pub page: usize,
     pub quit: bool,
     /// Last encoded window from the render worker (may lag the view state
@@ -69,10 +110,11 @@ pub struct App {
 }
 
 impl App {
-    /// Open the library browser rooted at `library_root`.
-    pub fn browse(library_root: PathBuf, config: Config) -> Self {
+    /// Open the dashboard, with the library browser rooted at `library_root`
+    /// one key away.
+    pub fn home(library_root: PathBuf, config: Config) -> Self {
         Self::with(
-            Mode::Browse,
+            Mode::Dashboard,
             Some(library_root.clone()),
             library_root,
             config,
@@ -97,6 +139,7 @@ impl App {
             entries: Vec::new(),
             images: Vec::new(),
             selected: 0,
+            menu: 0,
             page: 0,
             quit: false,
             shown: None,
@@ -214,6 +257,7 @@ impl App {
     /// Dispatch a key press to the handler for the current mode.
     pub fn on_key(&mut self, key: KeyEvent) {
         match self.mode {
+            Mode::Dashboard => self.on_key_dashboard(key.code),
             Mode::Browse | Mode::Setup => self.on_key_list(key.code),
             Mode::View => self.on_key_view(key.code),
         }
@@ -224,7 +268,8 @@ impl App {
     fn on_key_list(&mut self, code: KeyCode) {
         let setup = self.mode == Mode::Setup;
         match code {
-            KeyCode::Char('q' | 'Q') => self.quit = true,
+            KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Dashboard,
             KeyCode::Char('j') | KeyCode::Down => self.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
@@ -238,6 +283,47 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.go_parent(),
             KeyCode::Char('s') if setup => self.set_library_here(),
             _ => {}
+        }
+    }
+
+    fn on_key_dashboard(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('j') | KeyCode::Down => self.menu_move(1),
+            KeyCode::Char('k') | KeyCode::Up => self.menu_move(-1),
+            KeyCode::Char('g') | KeyCode::Home => self.menu = 0,
+            KeyCode::Char('G') | KeyCode::End => self.menu = MENU.len() - 1,
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                self.activate_menu(MENU[self.menu].action);
+            }
+            KeyCode::Char(c) => {
+                if let Some(item) = MENU.iter().find(|m| m.key == c && m.enabled) {
+                    self.activate_menu(item.action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Step the menu selection by `step`, skipping disabled entries; stays put
+    /// when no enabled entry lies that way.
+    fn menu_move(&mut self, step: isize) {
+        let mut i = self.menu;
+        while let Some(next) = i.checked_add_signed(step).filter(|&n| n < MENU.len()) {
+            i = next;
+            if MENU[i].enabled {
+                self.menu = i;
+                return;
+            }
+        }
+    }
+
+    fn activate_menu(&mut self, action: Action) {
+        match action {
+            Action::Library if self.library_root.is_some() => self.mode = Mode::Browse,
+            Action::Library => self.mode = Mode::Setup,
+            Action::Quit => self.quit = true,
+            Action::Open | Action::Recent | Action::Options => {}
         }
     }
 
@@ -420,7 +506,8 @@ mod tests {
     #[test]
     fn browse_keys() {
         let root = scan::fixture::tree("browse", &["a/inner", "b"], &["1.png", "2.png"]);
-        let mut app = App::browse(root.clone(), Config::default());
+        let mut app = App::home(root.clone(), Config::default());
+        press(&mut app, KeyCode::Char('b'));
         assert_eq!(app.len(), 4);
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(app.selected, 0);
@@ -450,8 +537,42 @@ mod tests {
         assert_eq!(app.page, 0);
         press(&mut app, KeyCode::Char('q'));
         assert_eq!(app.mode, Mode::Browse);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Dashboard);
         assert!(!app.quit);
+        press(&mut app, KeyCode::Char('b'));
         press(&mut app, KeyCode::Char('Q'));
+        assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dashboard_keys() {
+        let root = scan::fixture::tree("dashboard", &["a"], &[]);
+        let mut app = App::home(root.clone(), Config::default());
+        assert_eq!((app.mode, app.menu), (Mode::Dashboard, 0));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.menu, 0);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(MENU[app.menu].action, Action::Quit, "skips soon entries");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(MENU[app.menu].action, Action::Quit);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.menu, 0);
+        for c in ['o', 'r', 's'] {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!((app.mode, app.quit), (Mode::Dashboard, false));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Browse);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Dashboard);
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Browse, root.join("a")));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
         assert!(app.quit);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -479,6 +600,10 @@ mod tests {
             "Setup roams above its start"
         );
         press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Dashboard);
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.mode, Mode::Setup, "no library yet");
+        press(&mut app, KeyCode::Char('Q'));
         assert!(app.quit);
         let _ = std::fs::remove_dir_all(&root);
     }

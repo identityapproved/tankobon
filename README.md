@@ -32,7 +32,8 @@ tankobon
 ```
 
 On first run it opens a picker at `$HOME`: move to your library directory
-and press `s` to save it. After that it starts in the library browser.
+and press `s` to save it. After that it starts on the dashboard, where `b`
+opens the library. Open, Recent and Options are greyed out as "soon".
 
 A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 `webp`, `gif`, `bmp`). Pages sort naturally, so `page2` comes before
@@ -42,8 +43,11 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 
 | Mode | Keys |
 | --- | --- |
-| Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up, `q` quit |
-| Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library, `q` quit |
+| Dashboard | `j`/`k` move, `Enter`/`l` open, `b` library, `q`/`Q` quit |
+| Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up |
+| | `q`/`Esc` dashboard, `Q` quit |
+| Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library |
+| | `q`/`Esc` dashboard, `Q` quit |
 | View | `n`/`Space` next, `p` prev, `Home`/`End` first/last page |
 | | `hjkl` pan, `gg`/`G` top/bottom, `f` fit width/height |
 | | `+`/`-` zoom, `0` reset, `q`/`Esc` back, `Q` quit |
