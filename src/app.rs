@@ -5,10 +5,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::geometry::{self, FitMode, Geometry};
 use crate::history::History;
 use crate::loader::Loader;
+use crate::options::SETTINGS;
 use crate::render::{Job, Rendered, Renderer};
 use crate::scan::{self, Entry, EntryKind, Listing};
 
@@ -31,6 +32,8 @@ pub enum Mode {
     Recent,
     /// Free file browser for folders outside the library.
     Open,
+    /// Settings, saved to the config as they change.
+    Options,
 }
 
 /// What a dashboard menu entry does.
@@ -49,30 +52,23 @@ pub struct MenuItem {
     pub action: Action,
     pub key: char,
     pub label: &'static str,
-    /// False for entries not built yet ("soon").
-    pub enabled: bool,
 }
 
 /// Recent reads the dashboard lists and opens with keys `1`..
 pub const DASHBOARD_RECENT: usize = 5;
 
 pub const MENU: &[MenuItem] = &[
-    MenuItem::new(Action::Continue, 'c', "Continue", true),
-    MenuItem::new(Action::Library, 'b', "Library", true),
-    MenuItem::new(Action::Open, 'o', "Open", true),
-    MenuItem::new(Action::Recent, 'r', "Recent", true),
-    MenuItem::new(Action::Options, 's', "Options", false),
-    MenuItem::new(Action::Quit, 'q', "Quit", true),
+    MenuItem::new(Action::Continue, 'c', "Continue"),
+    MenuItem::new(Action::Library, 'b', "Library"),
+    MenuItem::new(Action::Open, 'o', "Open"),
+    MenuItem::new(Action::Recent, 'r', "Recent"),
+    MenuItem::new(Action::Options, 's', "Options"),
+    MenuItem::new(Action::Quit, 'q', "Quit"),
 ];
 
 impl MenuItem {
-    const fn new(action: Action, key: char, label: &'static str, enabled: bool) -> Self {
-        Self {
-            action,
-            key,
-            label,
-            enabled,
-        }
+    const fn new(action: Action, key: char, label: &'static str) -> Self {
+        Self { action, key, label }
     }
 }
 
@@ -187,6 +183,10 @@ pub struct App {
     pub menu: usize,
     /// Selected row of the Recent screen.
     pub recent: usize,
+    /// Selected row of the Options screen.
+    pub option: usize,
+    /// Why the last settings save failed, shown in the status line.
+    pub notice: Option<String>,
     /// Where each folder was left; saved on leaving View and on quit.
     pub history: History,
     /// Folder each list screen (Browse, Open) was left in, so it reopens
@@ -211,6 +211,8 @@ pub struct App {
     config: Config,
     /// Set when `cwd` changed, so the loader's index-keyed cache can be cleared.
     dir_changed: bool,
+    /// Set when a setting changed, so `main` can rebuild its renderers.
+    settings_changed: bool,
 }
 
 impl App {
@@ -247,6 +249,9 @@ impl App {
             selected: 0,
             menu: 0,
             recent: 0,
+            option: 0,
+            notice: None,
+            settings_changed: false,
             history,
             left_in: HashMap::new(),
             cursors: HashMap::new(),
@@ -254,7 +259,7 @@ impl App {
             page: 0,
             quit: false,
             view: Pane::new(config.render_max_edge),
-            view_fit: FitMode::Height,
+            view_fit: config.fit(),
             view_zoom: 1.0,
             view_off: (0, 0),
             pending_g: false,
@@ -270,6 +275,15 @@ impl App {
     /// caller (which owns the loader) can clear its index-keyed cache once.
     pub fn take_dir_changed(&mut self) -> bool {
         std::mem::take(&mut self.dir_changed)
+    }
+
+    /// Whether a setting changed since the last check; consumes the flag.
+    pub fn take_settings_changed(&mut self) -> bool {
+        std::mem::take(&mut self.settings_changed)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// List row of the current page (images follow the folders).
@@ -311,7 +325,7 @@ impl App {
 
     /// Whether the current screen has a preview pane.
     pub fn wants_preview(&self) -> bool {
-        matches!(self.mode, Mode::Browse | Mode::Open | Mode::Setup)
+        self.config.preview() && matches!(self.mode, Mode::Browse | Mode::Open | Mode::Setup)
     }
 
     /// Resolve the preview for the selected entry: an image is itself, a
@@ -385,6 +399,7 @@ impl App {
             Mode::Browse | Mode::Setup | Mode::Open => self.on_key_list(key.code),
             Mode::Recent => self.on_key_recent(key.code),
             Mode::View => self.on_key_view(key.code),
+            Mode::Options => self.on_key_options(key.code),
         }
     }
 
@@ -452,12 +467,10 @@ impl App {
         }
     }
 
-    /// Whether `item` can be picked now: built, and for Continue and Recent,
-    /// something has been read.
+    /// Whether `item` can be picked now: Continue and Recent need something
+    /// read.
     pub fn menu_enabled(&self, item: &MenuItem) -> bool {
-        item.enabled
-            && !(matches!(item.action, Action::Continue | Action::Recent)
-                && self.history.is_empty())
+        !(matches!(item.action, Action::Continue | Action::Recent) && self.history.is_empty())
     }
 
     /// Move the menu cursor off a disabled entry, to the first enabled one.
@@ -479,8 +492,8 @@ impl App {
                 None => self.mode = Mode::Setup,
             },
             Action::Open => self.reopen(Mode::Open, home_dir()),
+            Action::Options => self.mode = Mode::Options,
             Action::Quit => self.quit = true,
-            Action::Options => {}
         }
     }
 
@@ -522,6 +535,43 @@ impl App {
             self.enter_dir(dir);
         }
         self.mode = mode;
+    }
+
+    fn on_key_options(&mut self, code: KeyCode) {
+        let setting = &SETTINGS[self.option];
+        match code {
+            KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Dashboard,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.option = (self.option + 1).min(SETTINGS.len() - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.option = self.option.saturating_sub(1),
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+                (setting.step)(&mut self.config, 1);
+                self.apply_settings();
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                (setting.step)(&mut self.config, -1);
+                self.apply_settings();
+            }
+            KeyCode::Char('r') => {
+                (setting.reset)(&mut self.config);
+                self.apply_settings();
+            }
+            _ => {}
+        }
+    }
+
+    /// Save the changed config and push it into the running state; `main`
+    /// rebuilds its renderers on `take_settings_changed`.
+    fn apply_settings(&mut self) {
+        self.notice = self.config.save().err().map(|e| format!("not saved: {e}"));
+        let cap = self.config.render_max_edge;
+        for pane in [&mut self.view, &mut self.preview.pane] {
+            pane.cap = cap;
+            pane.dirty = true;
+        }
+        self.settings_changed = true;
     }
 
     /// The list a folder belongs to: Browse inside the library, Open outside.
@@ -716,6 +766,7 @@ impl App {
         self.dir_changed = true;
         // Page indices repeat across directories: forget renders of the old one.
         self.view.shown = None;
+        self.view_fit = self.config.fit();
         self.apply(listing);
         let target = if left.parent() == Some(self.cwd.as_path()) {
             Some(&left)
@@ -743,7 +794,7 @@ impl App {
     fn set_library_here(&mut self) {
         let library = self.cwd.clone();
         self.config.library = Some(library.clone());
-        let _ = config::save(&self.config);
+        let _ = self.config.save();
         self.library_root = Some(library);
         self.mode = Mode::Browse;
     }
@@ -870,13 +921,15 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(on(&app), Action::Open);
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(on(&app), Action::Quit, "skips soon and empty Recent");
+        assert_eq!(on(&app), Action::Options, "skips empty Recent");
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Down);
         assert_eq!(on(&app), Action::Quit);
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
         assert_eq!(on(&app), Action::Library);
-        for c in ['c', 'r', 's', '1'] {
+        for c in ['c', 'r', '1'] {
             press(&mut app, KeyCode::Char(c));
         }
         assert_eq!((app.mode, app.quit), (Mode::Dashboard, false));
@@ -1166,6 +1219,33 @@ mod tests {
             root.join("c/y"),
             "and its folder after a trip to Open"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn options_change_settings_live() {
+        let root = scan::fixture::tree("options", &["v"], &["v/1.png"]);
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.mode, Mode::Options);
+        press(&mut app, KeyCode::Char('l'));
+        assert!(!app.config().preview() && app.take_settings_changed());
+        assert!(!app.take_settings_changed(), "flag is consumed");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.config().fit(), FitMode::Width);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.view.cap, Some(800), "Max render edge reaches the pane");
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.view.cap, None);
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('b'));
+        assert!(!app.wants_preview(), "preview off in Browse");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.mode, app.view_fit), (Mode::View, FitMode::Width));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

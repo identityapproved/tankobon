@@ -5,7 +5,8 @@ const PRESCALE_MAX_PIXELS: u64 = 12_000_000;
 const PRESCALE_MAX_WINDOWS: u64 = 4;
 
 /// How a page is scaled to the viewport before zoom is applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FitMode {
     /// Scale so the page width fills the viewport width.
     Width,

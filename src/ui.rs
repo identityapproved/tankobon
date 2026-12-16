@@ -8,6 +8,7 @@ use ratatui::{
 use ratatui_image::Image;
 
 use crate::app::{App, DASHBOARD_RECENT, MENU, Mode, Pane};
+use crate::options::SETTINGS;
 use crate::scan::{self, Entry, EntryKind};
 
 /// Dashboard title art, largest first; the first that fits is drawn verbatim.
@@ -62,6 +63,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Open => render_list(frame, app, body, " open "),
         Mode::Recent => render_recent(frame, app, body),
         Mode::View => render_view(frame, app, body),
+        Mode::Options => render_options(frame, app, body),
     }
 
     render_status(frame, app, status);
@@ -111,11 +113,12 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|m| {
             let text = format!("{}  {}", m.key, m.label);
-            match (app.menu_enabled(m), m.enabled) {
-                (true, _) => (text, Style::default()),
-                (false, true) => (text, dim()),
-                (false, false) => (format!("{text}  soon"), dim()),
-            }
+            let style = if app.menu_enabled(m) {
+                Style::default()
+            } else {
+                dim()
+            };
+            (text, style)
         })
         .collect();
 
@@ -200,6 +203,45 @@ fn dim() -> Style {
 /// Folder name for display.
 fn dir_name(dir: &std::path::Path) -> &str {
     scan::file_name(dir).unwrap_or("<?>")
+}
+
+/// Settings as a centered name/value list, with the selected row's hint
+/// below it.
+fn render_options(frame: &mut Frame, app: &App, area: Rect) {
+    let label_w = SETTINGS.iter().map(|s| s.label.len()).max().unwrap_or(0);
+    let rows: Vec<String> = SETTINGS
+        .iter()
+        .map(|s| format!("{:label_w$}   {}", s.label, (s.get)(app.config())))
+        .collect();
+    let hint = SETTINGS[app.option].hint;
+    let list_w = rows.iter().map(String::len).max().unwrap_or(0) + GUTTER;
+    let width = cells(list_w.max(hint.len())).min(area.width);
+    let block = center_rect(area, (width, cells(rows.len()) + 4));
+    let [title, list, _, hint_row] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(cells(rows.len())),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(block);
+
+    frame.render_widget(
+        Paragraph::new(Line::raw("Options").style(Style::default().add_modifier(Modifier::BOLD)))
+            .alignment(Alignment::Center),
+        title,
+    );
+    let list_area = center_rect(list, (cells(list_w), list.height));
+    let list_widget = List::new(rows)
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.option));
+    frame.render_stateful_widget(list_widget, list_area, &mut state);
+    frame.render_widget(
+        Paragraph::new(hint)
+            .style(dim())
+            .alignment(Alignment::Center),
+        hint_row,
+    );
 }
 
 /// Full reading history, newest first, with each folder's progress.
@@ -327,6 +369,10 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             app.cwd.display(),
             app.len(),
         ),
+        Mode::Options => match &app.notice {
+            Some(notice) => format!(" OPTIONS  {notice}"),
+            None => " OPTIONS  [j/k move, h/l change, r reset, q home, Q quit]".to_string(),
+        },
         Mode::Setup => format!(
             " SETUP  {}  [j/k move, Enter open, h up, s set library, q home, Q quit]",
             app.cwd.display(),
@@ -380,7 +426,7 @@ mod tests {
 
         let big = screen(100, 30);
         assert!(big.contains(&big_art), "{big}");
-        assert!(big.contains("> b  Library") && big.contains("Options  soon"));
+        assert!(big.contains("> b  Library") && !big.contains("soon"));
         let small = screen(60, 20);
         assert!(
             !small.contains(&big_art) && small.contains(&small_art),
@@ -396,6 +442,19 @@ mod tests {
         let gap = |s: &str| row(s, "nothing yet") - row(s, "q  Quit");
         let tall = screen(100, 50);
         assert!(gap(&tall) > gap(&big), "{tall}");
+    }
+
+    #[test]
+    fn options_rows_and_hint() {
+        let mut app = App::home(std::env::temp_dir(), Config::default(), History::default());
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let s = draw(&mut app, 100, 20);
+        assert!(s.contains("Preview             on"), "{s}");
+        assert!(s.contains("> Fit                 height"), "{s}");
+        assert!(s.contains("Graphics            auto"), "{s}");
+        assert!(s.contains("how a newly opened folder fits pages"), "{s}");
+        assert!(s.contains("OPTIONS  [j/k move"), "{s}");
     }
 
     #[test]

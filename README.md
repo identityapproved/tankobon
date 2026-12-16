@@ -35,7 +35,7 @@ tankobon ~/manga/some-volume/012.png
 
 On first run it opens a picker at `$HOME`: move to your library directory
 and press `s` to save it. After that it starts on the dashboard, where `b`
-opens the library. Options is greyed out as "soon".
+opens the library and `s` opens Options.
 
 `o` on the dashboard opens a browser for folders outside the library. It
 starts at `$HOME`, can climb up to `/`, and comes back to where U left it.
@@ -45,6 +45,10 @@ page, an image at that page. A folder without pages opens in that browser.
 On a terminal 100 columns or wider, the lists get a preview on the right
 half: the selected page, or the first page of the selected folder. A folder
 that only holds other folders shows no preview.
+
+Options changes the settings below live and saves them to `config.toml`
+right away: the preview, the fit a folder opens with, preloaded pages, max
+render edge, sixel gray levels and the graphics protocol (`auto` or forced).
 
 Lists remember their place like [yazi](https://github.com/sxyazi/yazi):
 the cursor goes back to where it was in every folder, `h` lands on the
@@ -75,6 +79,8 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 | Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up |
 | | `q`/`Esc` dashboard, `Q` quit |
 | Open | same as Browse, but `h` climbs up to `/` |
+| Options | `j`/`k` move, `l`/`Enter` next value, `h` previous, `r` reset |
+| | `q`/`Esc` dashboard, `Q` quit |
 | Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library |
 | | `q`/`Esc` dashboard, `Q` quit |
 | View | `n`/`Space` next, `p` prev, `Home`/`End` first/last page |
@@ -94,6 +100,11 @@ render_max_edge = 1600
 # optional: gray levels for black-and-white pages on sixel (2-256,
 # default 32); fewer is faster, more smooths gradients
 sixel_gray_levels = 32
+# optional: the rest default as shown; Options sets them all for U
+preview = true
+fit = "height"       # or "width"
+preload = 2          # pages decoded ahead and behind
+protocol = "sixel"   # unset = detect; kitty, iterm2, halfblocks
 ```
 
 The picker writes `library` for U. A broken file falls back to defaults

@@ -3,6 +3,7 @@ mod config;
 mod geometry;
 mod history;
 mod loader;
+mod options;
 mod render;
 mod resample;
 mod scan;
@@ -15,14 +16,12 @@ use std::time::Duration;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::layout::Rect;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 
 use crate::app::{App, Mode, home_dir};
+use crate::config::{Config, Graphics};
 use crate::loader::Loader;
 use crate::render::Renderer;
-
-/// Pages ahead/behind the current one to keep decoded.
-const PRELOAD_RADIUS: usize = 2;
 
 const USAGE: &str = "usage: tankobon [PATH]
        tankobon -h | --help | -V | --version
@@ -72,7 +71,6 @@ fn main() -> std::io::Result<()> {
     // Start from the persisted library; with none configured yet, drop into the
     // first-run picker rooted at $HOME so the user can choose and save one.
     let cfg = config::load();
-    let gray_levels = cfg.sixel_gray_levels;
     let history = history::History::load();
     let mut app = match cfg.library.clone() {
         Some(library) => App::home(library, cfg, history),
@@ -85,7 +83,7 @@ fn main() -> std::io::Result<()> {
     // ratatui::init() enables raw mode + alternate screen and installs a
     // panic hook that restores the terminal, so a panic won't wreck the shell.
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, app, gray_levels);
+    let result = run(&mut terminal, app);
     ratatui::restore();
     result
 }
@@ -96,27 +94,28 @@ fn exit_usage(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-fn run(
-    terminal: &mut DefaultTerminal,
-    mut app: App,
-    gray_levels: Option<u16>,
-) -> std::io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     // Query the terminal (now in raw mode) for font size + graphics protocol.
     let picker = Picker::from_query_stdio().map_err(std::io::Error::other)?;
     let font = picker.font_size();
-    let mut renderer = Renderer::new(picker, gray_levels);
+    let mut renderer = new_renderer(picker, app.config());
     let mut loader = Loader::new();
-    let mut preview_renderer = Renderer::new(picker, gray_levels);
+    let mut preview_renderer = new_renderer(picker, app.config());
     let mut preview_loader = Loader::latest_only();
 
     while !app.quit {
+        if app.take_settings_changed() {
+            // Gray levels and protocol live in the render workers.
+            renderer = new_renderer(picker, app.config());
+            preview_renderer = new_renderer(picker, app.config());
+        }
         if app.take_dir_changed() {
             // The loader cache is keyed by page index, which repeats across
             // directories; drop it so a new directory can't show stale pages.
             loader.clear();
         }
         loader.drain();
-        loader.evict_far(app.page, PRELOAD_RADIUS + 1);
+        loader.evict_far(app.page, app.config().preload() + 1);
         if let Some(done) = renderer.take_latest() {
             app.view.accept(done);
         }
@@ -169,6 +168,20 @@ fn run(
     Ok(())
 }
 
+/// A render worker for the configured gray levels and graphics protocol
+/// (the detected one unless forced).
+fn new_renderer(mut picker: Picker, cfg: &Config) -> Renderer {
+    if let Some(g) = cfg.protocol {
+        picker.set_protocol_type(match g {
+            Graphics::Sixel => ProtocolType::Sixel,
+            Graphics::Kitty => ProtocolType::Kitty,
+            Graphics::Iterm2 => ProtocolType::Iterm2,
+            Graphics::Halfblocks => ProtocolType::Halfblocks,
+        });
+    }
+    Renderer::new(picker, cfg.sixel_gray_levels)
+}
+
 /// How often the loop checks for decode/render results while waiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -191,7 +204,7 @@ fn schedule_preloads(app: &App, loader: &mut Loader) {
     }
 
     let mut indices = vec![app.page];
-    for step in 1..=PRELOAD_RADIUS {
+    for step in 1..=app.config().preload() {
         indices.push(app.page + step);
         if app.page >= step {
             indices.push(app.page - step);
