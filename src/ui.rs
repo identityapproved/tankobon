@@ -7,7 +7,7 @@ use ratatui::{
 };
 use ratatui_image::Image;
 
-use crate::app::{App, DASHBOARD_RECENT, MENU, Mode};
+use crate::app::{App, DASHBOARD_RECENT, MENU, Mode, Pane};
 use crate::scan::{self, Entry, EntryKind};
 
 /// Dashboard title art, largest first; the first that fits is drawn verbatim.
@@ -29,6 +29,28 @@ pub fn view_image_inner(area: Rect) -> Rect {
     Block::default().borders(Borders::ALL).inner(body)
 }
 
+/// The preview pane for body `body`: the right half, when the body is wide
+/// enough to spare it.
+fn preview_pane(body: Rect) -> Option<Rect> {
+    (body.width >= PREVIEW_MIN_W).then(|| {
+        let width = body.width / 2;
+        Rect {
+            x: body.right() - width,
+            width,
+            ..body
+        }
+    })
+}
+
+/// Inner rect of the bordered preview pane for `area` (full screen). Shared
+/// with `main`, like `view_image_inner`.
+pub fn preview_inner(area: Rect) -> Option<Rect> {
+    preview_pane(split(area).0).map(|pane| Block::default().borders(Borders::ALL).inner(pane))
+}
+
+/// Narrowest body that gets a preview pane.
+const PREVIEW_MIN_W: u16 = 100;
+
 /// Top-level render entry point: body area plus a one-line status bar.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let (body, status) = split(frame.area());
@@ -37,6 +59,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Dashboard => render_dashboard(frame, app, body),
         Mode::Browse => render_list(frame, app, body, " tankobon "),
         Mode::Setup => render_list(frame, app, body, " pick library "),
+        Mode::Open => render_list(frame, app, body, " open "),
         Mode::Recent => render_recent(frame, app, body),
         Mode::View => render_view(frame, app, body),
     }
@@ -202,7 +225,21 @@ fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Shared directory listing used by both Browse and Setup: directories (with a
 /// trailing `/` and dimmed) above images.
-fn render_list(frame: &mut Frame, app: &App, area: Rect, title: &str) {
+/// A list screen, with the preview pane on the right when it fits.
+fn render_list(frame: &mut Frame, app: &mut App, area: Rect, title: &str) {
+    let mut area = area;
+    if let Some(pane) = preview_pane(area) {
+        area.width -= pane.width;
+        let preview = &mut app.preview;
+        if preview.path.is_some() {
+            render_picture(frame, " preview ", &mut preview.pane, pane);
+        } else {
+            let block = Block::default().borders(Borders::ALL).title(" preview ");
+            let inner = block.inner(pane);
+            frame.render_widget(block, pane);
+            frame.render_widget(Paragraph::new("no pages").style(dim()), inner);
+        }
+    }
     let items: Vec<ListItem> = app.entries.iter().map(|e| list_item(app, e)).collect();
 
     let list = List::new(items)
@@ -236,12 +273,16 @@ fn list_item(app: &App, entry: &Entry) -> ListItem<'static> {
 }
 
 fn render_view(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" view ");
+    render_picture(frame, " view ", &mut app.view, area);
+}
+
+/// A bordered pane with a rendered page centered in it, or why there is none.
+fn render_picture(frame: &mut Frame, title: &str, pane: &mut Pane, area: Rect) {
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let failed = app.current_failed();
-    match &mut app.shown {
+    let failed = pane.failed;
+    match &mut pane.shown {
         // The worker encoded exactly `cells`, so this only places it.
         Some(shown) if !failed => {
             let target = center_rect(inner, shown.cells);
@@ -273,15 +314,16 @@ fn center_rect(area: Rect, cells: (u16, u16)) -> Rect {
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     let status = match app.mode {
         Mode::Dashboard => {
-            " HOME  [j/k move, Enter open, c continue, b library, r recent, 1-5 recent, Q quit]"
+            " HOME  [j/k move, Enter open, c continue, b library, o open, r recent, 1-5 recent, Q quit]"
                 .to_string()
         }
         Mode::Recent => format!(
             " RECENT  {} read(s)  [j/k move, Enter open, q home, Q quit]",
             app.history.reads().len(),
         ),
-        Mode::Browse => format!(
-            " BROWSE  {}  {} item(s)  [j/k move, Enter open, h up, q home, Q quit]",
+        Mode::Browse | Mode::Open => format!(
+            " {}  {}  {} item(s)  [j/k move, Enter open, h up, q home, Q quit]",
+            if app.mode == Mode::Open { "OPEN" } else { "BROWSE" },
             app.cwd.display(),
             app.len(),
         ),
@@ -338,7 +380,7 @@ mod tests {
 
         let big = screen(100, 30);
         assert!(big.contains(&big_art), "{big}");
-        assert!(big.contains("> b  Library") && big.contains("Open  soon"));
+        assert!(big.contains("> b  Library") && big.contains("Options  soon"));
         let small = screen(60, 20);
         assert!(
             !small.contains(&big_art) && small.contains(&small_art),
@@ -354,6 +396,25 @@ mod tests {
         let gap = |s: &str| row(s, "nothing yet") - row(s, "q  Quit");
         let tall = screen(100, 50);
         assert!(gap(&tall) > gap(&big), "{tall}");
+    }
+
+    #[test]
+    fn preview_pane_on_wide_screens_only() {
+        let root = crate::scan::fixture::tree("ui-preview", &["v"], &["v/1.png"]);
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.sync_preview();
+        let wide = draw(&mut app, 120, 20);
+        let top = wide.lines().next().unwrap();
+        assert_eq!(top.chars().nth(60), Some('┌'), "pane at column 60\n{wide}");
+        assert!(top.contains(" preview "), "{wide}");
+        assert!(
+            wide.contains("loading…") && top.contains(" tankobon "),
+            "{wide}"
+        );
+        let narrow = draw(&mut app, 99, 20);
+        assert!(!narrow.contains(" preview "), "{narrow}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

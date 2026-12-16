@@ -29,11 +29,26 @@ install and run it from the checkout with `cargo run --release`.
 
 ```sh
 tankobon
+tankobon ~/manga/some-volume
+tankobon ~/manga/some-volume/012.png
 ```
 
 On first run it opens a picker at `$HOME`: move to your library directory
 and press `s` to save it. After that it starts on the dashboard, where `b`
-opens the library. Open and Options are greyed out as "soon".
+opens the library. Options is greyed out as "soon".
+
+`o` on the dashboard opens a browser for folders outside the library. It
+starts at `$HOME`, can climb up to `/`, and comes back to where U left it.
+A path on the command line opens straight into View: a folder at its saved
+page, an image at that page. A folder without pages opens in that browser.
+
+On a terminal 100 columns or wider, the lists get a preview on the right
+half: the selected page, or the first page of the selected folder. A folder
+that only holds other folders shows no preview.
+
+Lists remember their place like [yazi](https://github.com/sxyazi/yazi):
+the cursor goes back to where it was in every folder, `h` lands on the
+folder U came from, and Library and Open each reopen in the folder U left.
 
 It remembers the last page of every folder U read: `c` continues the
 newest one, the dashboard lists the last five (`1`-`5` open them), `r`
@@ -55,10 +70,11 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 | Mode | Keys |
 | --- | --- |
 | Dashboard | `j`/`k` move, `Enter`/`l` open, `c` continue, `b` library |
-| | `r` recent, `1`-`5` open a recent read, `q`/`Q` quit |
+| | `o` open any folder, `r` recent, `1`-`5` open a recent read, `q`/`Q` quit |
 | Recent | `j`/`k` move, `Enter`/`l` open, `q`/`Esc` dashboard, `Q` quit |
 | Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up |
 | | `q`/`Esc` dashboard, `Q` quit |
+| Open | same as Browse, but `h` climbs up to `/` |
 | Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library |
 | | `q`/`Esc` dashboard, `Q` quit |
 | View | `n`/`Space` next, `p` prev, `Home`/`End` first/last page |

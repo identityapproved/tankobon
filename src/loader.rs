@@ -43,6 +43,16 @@ pub struct Loader {
 
 impl Loader {
     pub fn new() -> Self {
+        Self::spawn(false)
+    }
+
+    /// A loader that only decodes the newest queued request and skips the
+    /// rest, for a preview where every earlier request is already stale.
+    pub fn latest_only() -> Self {
+        Self::spawn(true)
+    }
+
+    fn spawn(latest_only: bool) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let (res_tx, res_rx) = mpsc::channel::<Decoded>();
 
@@ -50,7 +60,12 @@ impl Loader {
             // Decode requests in FIFO order until the main thread hangs up.
             // The current page is requested first, so it decodes before its
             // neighbours.
-            while let Ok(req) = req_rx.recv() {
+            while let Ok(mut req) = req_rx.recv() {
+                if latest_only {
+                    while let Ok(newer) = req_rx.try_recv() {
+                        req = newer;
+                    }
+                }
                 let image = image::ImageReader::open(&req.path)
                     .ok()
                     .and_then(|reader| reader.decode().ok())

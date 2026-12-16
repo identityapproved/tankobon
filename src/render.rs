@@ -61,6 +61,8 @@ pub struct Renderer {
     next_id: u64,
     /// Id of the newest submitted job until its result comes back.
     awaiting: Option<u64>,
+    /// Results with a lower id are dropped (see `discard_pending`).
+    first_wanted: u64,
 }
 
 impl Renderer {
@@ -76,6 +78,7 @@ impl Renderer {
             rx: res_rx,
             next_id: 0,
             awaiting: None,
+            first_wanted: 0,
         }
     }
 
@@ -86,10 +89,20 @@ impl Renderer {
         let _ = self.tx.send((id, job));
     }
 
+    /// Drop results of jobs already submitted, for when their image is no
+    /// longer wanted.
+    pub fn discard_pending(&mut self) {
+        self.first_wanted = self.next_id;
+        self.awaiting = None;
+    }
+
     /// Newest finished render, if any arrived since the last call.
     pub fn take_latest(&mut self) -> Option<Rendered> {
         let mut latest = None;
         while let Ok((id, done)) = self.rx.try_recv() {
+            if id < self.first_wanted {
+                continue;
+            }
             if Some(id) == self.awaiting {
                 self.awaiting = None;
             }

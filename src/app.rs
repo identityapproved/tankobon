@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -5,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 
 use crate::config::{self, Config};
-use crate::geometry::{self, FitMode};
+use crate::geometry::{self, FitMode, Geometry};
 use crate::history::History;
 use crate::loader::Loader;
 use crate::render::{Job, Rendered, Renderer};
@@ -16,7 +17,7 @@ const ZOOM_MAX: f32 = 8.0;
 const ZOOM_STEP: f32 = 1.25;
 
 /// Which screen the app is currently showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     /// Home screen: title art, menu, recent reads.
     Dashboard,
@@ -28,6 +29,8 @@ pub enum Mode {
     Setup,
     /// Full reading history.
     Recent,
+    /// Free file browser for folders outside the library.
+    Open,
 }
 
 /// What a dashboard menu entry does.
@@ -56,7 +59,7 @@ pub const DASHBOARD_RECENT: usize = 5;
 pub const MENU: &[MenuItem] = &[
     MenuItem::new(Action::Continue, 'c', "Continue", true),
     MenuItem::new(Action::Library, 'b', "Library", true),
-    MenuItem::new(Action::Open, 'o', "Open", false),
+    MenuItem::new(Action::Open, 'o', "Open", true),
     MenuItem::new(Action::Recent, 'r', "Recent", true),
     MenuItem::new(Action::Options, 's', "Options", false),
     MenuItem::new(Action::Quit, 'q', "Quit", true),
@@ -79,6 +82,95 @@ pub struct Shown {
     pub cells: (u16, u16),
 }
 
+/// One picture on screen, View's page or the preview: what it shows and
+/// when it needs a new render.
+#[derive(Default)]
+pub struct Pane {
+    /// Last encoded window from the render worker (may lag the state by one
+    /// render; kept on screen instead of blanking).
+    pub shown: Option<Shown>,
+    /// True when the source failed to decode (vs. still loading).
+    pub failed: bool,
+    /// Set when a new render must be submitted next refresh.
+    dirty: bool,
+    /// Last viewport size in pixels.
+    vp: (u32, u32),
+    /// `render_max_edge` from the config: longest encoded edge.
+    cap: Option<u32>,
+}
+
+impl Pane {
+    fn new(cap: Option<u32>) -> Self {
+        Self {
+            dirty: true,
+            cap,
+            ..Self::default()
+        }
+    }
+
+    /// Submit a render of loader entry `index` into `inner` when the viewport
+    /// changed or a render was requested. `place` picks fit, zoom and offset
+    /// from the source and viewport sizes (px). Returns the geometry used.
+    fn refresh(
+        &mut self,
+        font: (u16, u16),
+        inner: Rect,
+        loader: &Loader,
+        index: usize,
+        renderer: &mut Renderer,
+        place: impl FnOnce((u32, u32), (u32, u32)) -> (FitMode, f32, (i64, i64)),
+    ) -> Option<Geometry> {
+        let vp = (
+            u32::from(inner.width) * u32::from(font.0),
+            u32::from(inner.height) * u32::from(font.1),
+        );
+        if vp != self.vp {
+            self.vp = vp;
+            self.dirty = true;
+        }
+        if !self.dirty || vp.0 == 0 || vp.1 == 0 {
+            return None;
+        }
+        let Some(source) = loader.get(index) else {
+            // Not decoded yet (or failed): stay dirty and retry next frame.
+            self.failed = loader.failed(index);
+            return None;
+        };
+        self.failed = false;
+        let src = (source.width(), source.height());
+        let (fit, zoom, off) = place(src, vp);
+        let geom = geometry::geometry(src, vp, fit, zoom, off, self.cap);
+        renderer.submit(Job {
+            source: source.clone(),
+            geom,
+            cells: geom.cells(font),
+        });
+        self.dirty = false;
+        Some(geom)
+    }
+
+    /// Take a finished render; failed encodes keep the previous image.
+    pub fn accept(&mut self, done: Rendered) {
+        if let Some(protocol) = done.protocol {
+            self.shown = Some(Shown {
+                protocol,
+                cells: done.cells,
+            });
+        }
+    }
+}
+
+/// Preview pane state for the list screens. Decoded and rendered by their
+/// own loader and renderer, so View's page cache stays untouched.
+#[derive(Default)]
+pub struct Preview {
+    /// Selected entry the preview was resolved for; rescans only on change.
+    key: Option<PathBuf>,
+    /// Image shown for that entry, `None` when it has no pages.
+    pub path: Option<PathBuf>,
+    pub pane: Pane,
+}
+
 /// Whole application state.
 pub struct App {
     pub mode: Mode,
@@ -97,29 +189,28 @@ pub struct App {
     pub recent: usize,
     /// Where each folder was left; saved on leaving View and on quit.
     pub history: History,
+    /// Folder each list screen (Browse, Open) was left in, so it reopens
+    /// there.
+    left_in: HashMap<Mode, PathBuf>,
+    /// Entry the cursor was on in each visited folder, restored on return.
+    cursors: HashMap<PathBuf, PathBuf>,
+    pub preview: Preview,
     pub page: usize,
     pub quit: bool,
-    /// Last encoded window from the render worker (may lag the view state
-    /// by one render; kept on screen instead of blanking).
-    pub shown: Option<Shown>,
+    /// The page shown in View.
+    pub view: Pane,
     /// Fit strategy for the current page.
     pub view_fit: FitMode,
     /// Zoom multiplier on top of the fit scale.
     view_zoom: f32,
     /// Pan offset into the scaled image, in scaled-image pixels.
     view_off: (i64, i64),
-    /// Set when a new render must be submitted next refresh.
-    view_dirty: bool,
     /// True after a lone `g`, so the next `g` (gg) pans to the top.
     pending_g: bool,
-    /// Last viewport size in pixels, used to size pan steps and clamp offsets.
-    view_vp: (u32, u32),
     /// Loaded config; saved back whole so unknown-to-this-screen fields survive.
     config: Config,
     /// Set when `cwd` changed, so the loader's index-keyed cache can be cleared.
     dir_changed: bool,
-    /// True when the current page's decode failed (drives the View error text).
-    view_failed: bool,
 }
 
 impl App {
@@ -157,18 +248,18 @@ impl App {
             menu: 0,
             recent: 0,
             history,
+            left_in: HashMap::new(),
+            cursors: HashMap::new(),
+            preview: Preview::default(),
             page: 0,
             quit: false,
-            shown: None,
+            view: Pane::new(config.render_max_edge),
             view_fit: FitMode::Height,
             view_zoom: 1.0,
             view_off: (0, 0),
-            view_dirty: true,
             pending_g: false,
-            view_vp: (0, 0),
             config,
             dir_changed: false,
-            view_failed: false,
         };
         app.rescan();
         app.menu_fix();
@@ -179,6 +270,11 @@ impl App {
     /// caller (which owns the loader) can clear its index-keyed cache once.
     pub fn take_dir_changed(&mut self) -> bool {
         std::mem::take(&mut self.dir_changed)
+    }
+
+    /// List row of the current page (images follow the folders).
+    fn page_row(&self) -> usize {
+        self.entries.len() - self.images.len() + self.page
     }
 
     /// Rebuild `entries` + `images` from the current `cwd` and reset selection.
@@ -204,55 +300,67 @@ impl App {
         if self.mode != Mode::View {
             return;
         }
-        let vp = (
-            inner.width as u32 * font.0 as u32,
-            inner.height as u32 * font.1 as u32,
-        );
-        if vp != self.view_vp {
-            self.view_vp = vp;
-            self.mark();
+        let place = (self.view_fit, self.view_zoom, self.view_off);
+        if let Some(geom) = self
+            .view
+            .refresh(font, inner, loader, self.page, renderer, |_, _| place)
+        {
+            self.view_off = geom.off;
         }
-        if !self.view_dirty || vp.0 == 0 || vp.1 == 0 {
-            return;
-        }
-        let Some(source) = loader.get(self.page) else {
-            // Not decoded yet (or failed): stay dirty and retry next frame.
-            self.view_failed = loader.failed(self.page);
-            return;
-        };
-        self.view_failed = false;
-
-        let geom = geometry::geometry(
-            (source.width(), source.height()),
-            vp,
-            self.view_fit,
-            self.view_zoom,
-            self.view_off,
-            self.config.render_max_edge,
-        );
-        self.view_off = geom.off;
-
-        renderer.submit(Job {
-            source: source.clone(),
-            geom,
-            cells: geom.cells(font),
-        });
-        self.view_dirty = false;
     }
 
-    /// Take a finished render; failed encodes keep the previous image.
-    pub fn accept(&mut self, done: Rendered) {
-        if let Some(protocol) = done.protocol {
-            self.shown = Some(Shown {
-                protocol,
-                cells: done.cells,
-            });
+    /// Whether the current screen has a preview pane.
+    pub fn wants_preview(&self) -> bool {
+        matches!(self.mode, Mode::Browse | Mode::Open | Mode::Setup)
+    }
+
+    /// Resolve the preview for the selected entry: an image is itself, a
+    /// folder its own first page (none for a folder of folders). True when the
+    /// selection changed, so the caller can restart the decode of
+    /// `preview.path`.
+    pub fn sync_preview(&mut self) -> bool {
+        let entry = self.entries.get(self.selected);
+        let key = entry.map(|e| e.path.clone());
+        if key == self.preview.key {
+            return false;
         }
+        let path = entry.and_then(|e| match e.kind {
+            EntryKind::Image => Some(e.path.clone()),
+            EntryKind::Dir => scan::scan_dir(&e.path).images.first().cloned(),
+        });
+        self.preview = Preview {
+            key,
+            path,
+            pane: Pane::new(self.config.render_max_edge),
+        };
+        true
+    }
+
+    /// Submit a render of the decoded preview (loader index 0), fitted inside
+    /// `inner` by whichever side binds.
+    pub fn refresh_preview(
+        &mut self,
+        font: (u16, u16),
+        loader: &Loader,
+        renderer: &mut Renderer,
+        inner: Rect,
+    ) {
+        self.preview
+            .pane
+            .refresh(font, inner, loader, 0, renderer, |(w, h), (vw, vh)| {
+                let wide = u64::from(w) * u64::from(vh) > u64::from(h) * u64::from(vw);
+                let fit = if wide {
+                    FitMode::Width
+                } else {
+                    FitMode::Height
+                };
+                (fit, 1.0, (0, 0))
+            });
     }
 
     /// Request a new render on the next refresh.
     fn mark(&mut self) {
-        self.view_dirty = true;
+        self.view.dirty = true;
     }
 
     /// Number of browse rows.
@@ -270,28 +378,26 @@ impl App {
         (self.view_zoom * 100.0).round() as u32
     }
 
-    /// True when the current page failed to decode (vs. still loading).
-    pub fn current_failed(&self) -> bool {
-        self.view_failed
-    }
-
     /// Dispatch a key press to the handler for the current mode.
     pub fn on_key(&mut self, key: KeyEvent) {
         match self.mode {
             Mode::Dashboard => self.on_key_dashboard(key.code),
-            Mode::Browse | Mode::Setup => self.on_key_list(key.code),
+            Mode::Browse | Mode::Setup | Mode::Open => self.on_key_list(key.code),
             Mode::Recent => self.on_key_recent(key.code),
             Mode::View => self.on_key_view(key.code),
         }
     }
 
-    /// Browse and Setup share list keys; Setup opens only directories and
-    /// adds `s` to save the library.
+    /// Browse, Setup and Open share list keys; Setup opens only directories
+    /// and adds `s` to save the library.
     fn on_key_list(&mut self, code: KeyCode) {
         let setup = self.mode == Mode::Setup;
         match code {
             KeyCode::Char('Q') => self.quit = true,
-            KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Dashboard,
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.left_in.insert(self.mode, self.cwd.clone());
+                self.mode = Mode::Dashboard;
+            }
             KeyCode::Char('j') | KeyCode::Down => self.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
@@ -368,10 +474,13 @@ impl App {
                 self.recent = 0;
                 self.mode = Mode::Recent;
             }
-            Action::Library if self.library_root.is_some() => self.mode = Mode::Browse,
-            Action::Library => self.mode = Mode::Setup,
+            Action::Library => match self.library_root.clone() {
+                Some(root) => self.reopen(Mode::Browse, root),
+                None => self.mode = Mode::Setup,
+            },
+            Action::Open => self.reopen(Mode::Open, home_dir()),
             Action::Quit => self.quit = true,
-            Action::Open | Action::Options => {}
+            Action::Options => {}
         }
     }
 
@@ -402,6 +511,44 @@ impl App {
         }
     }
 
+    /// Show list screen `mode` in the folder it was left in, else `start`.
+    /// Browse never reopens outside the library.
+    fn reopen(&mut self, mode: Mode, start: PathBuf) {
+        let dir = match self.left_in.get(&mode) {
+            Some(dir) if mode != Mode::Browse || dir.starts_with(&start) => dir.clone(),
+            _ => start,
+        };
+        if dir != self.cwd {
+            self.enter_dir(dir);
+        }
+        self.mode = mode;
+    }
+
+    /// The list a folder belongs to: Browse inside the library, Open outside.
+    fn list_mode(&self) -> Mode {
+        match &self.library_root {
+            Some(root) if self.cwd.starts_with(root) => Mode::Browse,
+            _ => Mode::Open,
+        }
+    }
+
+    /// Open `path` from the command line: a folder with pages in View at its
+    /// saved page, an image at its own page, anything else as an Open list.
+    pub fn open_path(&mut self, path: &Path) {
+        let (dir, page) = if path.is_file() {
+            let Some(dir) = path.parent() else { return };
+            let page = scan::scan_dir(dir).images.iter().position(|p| p == path);
+            (dir.to_path_buf(), page)
+        } else {
+            (path.to_path_buf(), None)
+        };
+        let page = page.or_else(|| self.history.get(&dir).map(|r| r.page));
+        if !self.open_read(dir.clone(), page.unwrap_or(0)) {
+            self.enter_dir(dir);
+            self.mode = Mode::Open;
+        }
+    }
+
     /// Show `dir` in View at `page` (clamped), with the list cursor on that
     /// page. A folder that is gone or has no pages is dropped from the
     /// history instead, and nothing else changes; returns whether it opened.
@@ -416,12 +563,10 @@ impl App {
             self.menu_fix();
             return false;
         }
-        self.cwd = dir;
-        self.dir_changed = true;
-        self.shown = None;
-        self.apply(listing);
-        let page = page.min(self.images.len() - 1);
-        self.selected = self.entries.len() - self.images.len() + page;
+        self.switch_dir(dir, listing);
+        self.page = page.min(self.images.len() - 1);
+        self.selected = self.page_row();
+        let page = self.page;
         self.mode = Mode::View;
         self.goto_page(page);
         true
@@ -434,7 +579,8 @@ impl App {
         match code {
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.mode = Mode::Browse;
+                self.selected = self.page_row();
+                self.mode = self.list_mode();
                 let _ = self.history.save();
             }
             KeyCode::Char('n' | ' ') => self.page_next(),
@@ -472,8 +618,8 @@ impl App {
 
     /// Pan by a tenth of the viewport in the given direction (clamped on refresh).
     fn pan(&mut self, dx: i32, dy: i32) {
-        let step_x = (self.view_vp.0 / 10).max(1) as i64;
-        let step_y = (self.view_vp.1 / 10).max(1) as i64;
+        let step_x = (self.view.vp.0 / 10).max(1) as i64;
+        let step_y = (self.view.vp.1 / 10).max(1) as i64;
         self.view_off.0 += dx as i64 * step_x;
         self.view_off.1 += dy as i64 * step_y;
         self.mark();
@@ -491,7 +637,7 @@ impl App {
         // Keep the viewport center fixed on the same image point: offsets live in
         // scaled pixels, which grow by `f` with the zoom.
         let f = new_zoom / self.view_zoom;
-        let (vw, vh) = self.view_vp;
+        let (vw, vh) = self.view.vp;
         let remap = |off: i64, vp: u32| {
             ((off as f32 + vp as f32 / 2.0) * f - vp as f32 / 2.0).round() as i64
         };
@@ -552,15 +698,37 @@ impl App {
     }
 
     fn enter_dir(&mut self, path: PathBuf) {
-        self.cwd = path;
+        let listing = scan::scan_dir(&path);
+        self.switch_dir(path, listing);
+    }
+
+    /// Make `dir` (already scanned as `listing`) the current folder. The
+    /// cursor goes back where it was in `dir`, or onto the folder just left
+    /// when stepping up, as yazi does.
+    fn switch_dir(&mut self, dir: PathBuf, listing: Listing) {
+        if self.mode == Mode::View {
+            self.selected = self.page_row();
+        }
+        if let Some(entry) = self.entries.get(self.selected) {
+            self.cursors.insert(self.cwd.clone(), entry.path.clone());
+        }
+        let left = std::mem::replace(&mut self.cwd, dir);
         self.dir_changed = true;
         // Page indices repeat across directories: forget renders of the old one.
-        self.shown = None;
-        self.rescan();
+        self.view.shown = None;
+        self.apply(listing);
+        let target = if left.parent() == Some(self.cwd.as_path()) {
+            Some(&left)
+        } else {
+            self.cursors.get(&self.cwd)
+        };
+        if let Some(i) = target.and_then(|t| self.entries.iter().position(|e| e.path == *t)) {
+            self.selected = i;
+        }
     }
 
     /// Step up to the parent directory. In Browse, refuse to go above the
-    /// library root; in Setup, free up to the filesystem root.
+    /// library root; Setup and Open roam up to the filesystem root.
     fn go_parent(&mut self) {
         if self.mode == Mode::Browse && self.library_root.as_deref() == Some(self.cwd.as_path()) {
             return;
@@ -578,7 +746,6 @@ impl App {
         let _ = config::save(&self.config);
         self.library_root = Some(library);
         self.mode = Mode::Browse;
-        self.rescan();
     }
 
     /// Next page, rolling over into the next chapter at page 1.
@@ -633,6 +800,11 @@ impl App {
         self.view_off = (0, 0);
         self.mark();
     }
+}
+
+/// Best-effort home directory, falling back to the current directory.
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 #[cfg(test)]
@@ -696,12 +868,15 @@ mod tests {
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(on(&app), Action::Library, "Continue needs history");
         press(&mut app, KeyCode::Char('j'));
+        assert_eq!(on(&app), Action::Open);
+        press(&mut app, KeyCode::Char('j'));
         assert_eq!(on(&app), Action::Quit, "skips soon and empty Recent");
         press(&mut app, KeyCode::Down);
         assert_eq!(on(&app), Action::Quit);
         press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
         assert_eq!(on(&app), Action::Library);
-        for c in ['c', 'o', 'r', 's', '1'] {
+        for c in ['c', 'r', 's', '1'] {
             press(&mut app, KeyCode::Char(c));
         }
         assert_eq!((app.mode, app.quit), (Mode::Dashboard, false));
@@ -753,6 +928,12 @@ mod tests {
         assert_eq!((app.mode, app.page), (Mode::View, 0));
         press(&mut app, KeyCode::Char('q'));
         press(&mut app, KeyCode::Char('h'));
+        assert_eq!(
+            app.entries[app.selected].path,
+            root.join("v2"),
+            "lands on v2"
+        );
+        press(&mut app, KeyCode::Char('k'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             (app.mode, app.cwd.clone(), app.page),
@@ -865,6 +1046,126 @@ mod tests {
         assert_eq!(app.mode, Mode::Setup, "no library yet");
         press(&mut app, KeyCode::Char('Q'));
         assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_roams_and_returns() {
+        let base = scan::fixture::tree(
+            "open",
+            &["lib/v1", "else/one"],
+            &["lib/v1/1.png", "else/one/1.png", "else/one/2.png"],
+        );
+        let (lib, one) = (base.join("lib"), base.join("else/one"));
+        let mut app = App::home(lib.clone(), Config::default(), History::default());
+        app.left_in.insert(Mode::Open, base.join("else"));
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Open, base.join("else")));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.cwd, base, "Open roams freely");
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Dashboard);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.cwd, base, "Open resumes where it was left");
+
+        app.open_path(&one);
+        assert_eq!((app.mode, app.page), (Mode::View, 0));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Open, one.clone()));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Browse, lib.clone()));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(
+            app.mode,
+            Mode::Browse,
+            "inside the library View returns to Browse"
+        );
+
+        app.open_path(&one.join("2.png"));
+        assert_eq!(
+            (app.mode, app.page, app.cwd.clone()),
+            (Mode::View, 1, one.clone())
+        );
+        app.open_path(&one);
+        assert_eq!(app.page, 1, "a folder resumes its saved page");
+        app.open_path(&base.join("else"));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Open, base.join("else")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_targets() {
+        let root = scan::fixture::tree(
+            "preview",
+            &["series/v1", "series/v2", "vol", "empty"],
+            &["series/v2/1.png", "vol/a.png", "vol/b.png", "p.png"],
+        );
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        press(&mut app, KeyCode::Char('b'));
+        let mut target = || {
+            assert!(app.sync_preview());
+            let t = app.preview.path.clone();
+            press(&mut app, KeyCode::Char('j'));
+            t
+        };
+        assert_eq!(target(), None, "empty");
+        assert_eq!(target(), None, "pages two levels down are not used");
+        assert_eq!(target(), Some(root.join("vol/a.png")));
+        assert_eq!(target(), Some(root.join("p.png")));
+        assert!(!app.sync_preview(), "unchanged selection");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_positions_are_remembered() {
+        let root = scan::fixture::tree(
+            "cursors",
+            &["a", "b", "c/x", "c/y"],
+            &["c/y/1.png", "c/y/2.png", "c/y/3.png"],
+        );
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        let at = |app: &App| app.entries[app.selected].path.clone();
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(
+            at(&app),
+            root.join("c/y/3.png"),
+            "back from View on the page read"
+        );
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(at(&app), root.join("c/y"), "up lands on the folder left");
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(at(&app), root.join("c"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            at(&app),
+            root.join("c/y"),
+            "re-entering restores the cursor"
+        );
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(at(&app), root.join("c/y"), "Library keeps its place");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(
+            app.cwd,
+            root.join("c/y"),
+            "and its folder after a trip to Open"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

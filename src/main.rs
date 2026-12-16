@@ -17,23 +17,70 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 
-use crate::app::{App, Mode};
+use crate::app::{App, Mode, home_dir};
 use crate::loader::Loader;
 use crate::render::Renderer;
 
 /// Pages ahead/behind the current one to keep decoded.
 const PRELOAD_RADIUS: usize = 2;
 
+const USAGE: &str = "usage: tankobon [PATH]
+       tankobon -h | --help | -V | --version
+
+PATH is a folder of pages or one page to open; without it the dashboard opens.";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Run(Option<PathBuf>),
+    Help,
+    Version,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
+    let mut path = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-V" | "--version" => return Ok(Cli::Version),
+            s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
+            _ if path.is_some() => return Err("only one PATH is accepted".to_string()),
+            _ => path = Some(PathBuf::from(arg)),
+        }
+    }
+    Ok(Cli::Run(path))
+}
+
 fn main() -> std::io::Result<()> {
+    let path = match parse_args(std::env::args().skip(1)) {
+        Ok(Cli::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Cli::Version) => {
+            println!("tankobon {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(Cli::Run(path)) => path,
+        Err(e) => exit_usage(&e),
+    };
+    let path = path.map(|p| {
+        p.canonicalize()
+            .unwrap_or_else(|e| exit_usage(&format!("{}: {e}", p.display())))
+    });
+
     // Start from the persisted library; with none configured yet, drop into the
     // first-run picker rooted at $HOME so the user can choose and save one.
     let cfg = config::load();
     let gray_levels = cfg.sixel_gray_levels;
     let history = history::History::load();
-    let app = match cfg.library.clone() {
+    let mut app = match cfg.library.clone() {
         Some(library) => App::home(library, cfg, history),
         None => App::setup(home_dir(), cfg, history),
     };
+    if let Some(path) = path {
+        app.open_path(&path);
+    }
 
     // ratatui::init() enables raw mode + alternate screen and installs a
     // panic hook that restores the terminal, so a panic won't wreck the shell.
@@ -43,9 +90,10 @@ fn main() -> std::io::Result<()> {
     result
 }
 
-/// Best-effort home directory for the first-run picker, falling back to cwd.
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+/// Report a command-line error with the usage text and exit with status 2.
+fn exit_usage(msg: &str) -> ! {
+    eprintln!("tankobon: {msg}\n{USAGE}");
+    std::process::exit(2)
 }
 
 fn run(
@@ -58,6 +106,8 @@ fn run(
     let font = picker.font_size();
     let mut renderer = Renderer::new(picker, gray_levels);
     let mut loader = Loader::new();
+    let mut preview_renderer = Renderer::new(picker, gray_levels);
+    let mut preview_loader = Loader::latest_only();
 
     while !app.quit {
         if app.take_dir_changed() {
@@ -68,11 +118,27 @@ fn run(
         loader.drain();
         loader.evict_far(app.page, PRELOAD_RADIUS + 1);
         if let Some(done) = renderer.take_latest() {
-            app.accept(done);
+            app.view.accept(done);
         }
         let size = terminal.size()?;
         let inner = ui::view_image_inner(Rect::new(0, 0, size.width, size.height));
         app.refresh_view(font, &loader, &mut renderer, inner);
+        let preview = ui::preview_inner(Rect::new(0, 0, size.width, size.height))
+            .filter(|_| app.wants_preview());
+        if let Some(inner) = preview {
+            if app.sync_preview() {
+                preview_loader.clear();
+                preview_renderer.discard_pending();
+                if let Some(path) = &app.preview.path {
+                    preview_loader.request(0, path);
+                }
+            }
+            preview_loader.drain();
+            if let Some(done) = preview_renderer.take_latest() {
+                app.preview.pane.accept(done);
+            }
+            app.refresh_preview(font, &preview_loader, &mut preview_renderer, inner);
+        }
         terminal.draw(|frame| ui::render(frame, &mut app))?;
         schedule_preloads(&app, &mut loader);
 
@@ -81,8 +147,13 @@ fn run(
         let decoding = app.mode == Mode::View
             && !app.is_empty()
             && loader.get(app.page).is_none()
-            && !app.current_failed();
-        if (decoding || renderer.busy()) && !event::poll(POLL_INTERVAL)? {
+            && !app.view.failed;
+        let previewing = preview.is_some()
+            && (preview_renderer.busy()
+                || app.preview.path.is_some()
+                    && preview_loader.get(0).is_none()
+                    && !preview_loader.failed(0));
+        if (decoding || previewing || renderer.busy()) && !event::poll(POLL_INTERVAL)? {
             continue;
         }
         handle_event(&mut app, event::read()?);
@@ -131,5 +202,30 @@ fn schedule_preloads(app: &App, loader: &mut Loader) {
         if let Some(path) = app.images.get(index) {
             loader.request(index, path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, String> {
+        parse_args(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn parses_args() {
+        assert_eq!(parse(&[]), Ok(Cli::Run(None)));
+        assert_eq!(
+            parse(&["vol 1"]),
+            Ok(Cli::Run(Some(PathBuf::from("vol 1"))))
+        );
+        assert_eq!(parse(&["x", "--help"]), Ok(Cli::Help));
+        assert_eq!(parse(&["-V"]), Ok(Cli::Version));
+        assert_eq!(parse(&["-x"]), Err("unknown option: -x".to_string()));
+        assert_eq!(
+            parse(&["a", "b"]),
+            Err("only one PATH is accepted".to_string())
+        );
     }
 }
