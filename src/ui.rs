@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Flex, Layout, Rect},
+    layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
@@ -84,42 +84,60 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         center_rect(head, (head_w, head.height)),
     );
 
-    let items: Vec<ListItem> = MENU
+    let labels: Vec<(String, Style)> = MENU
         .iter()
         .map(|m| {
             let text = format!("{}  {}", m.key, m.label);
             match (app.menu_enabled(m), m.enabled) {
-                (true, _) => ListItem::new(text),
-                (false, true) => ListItem::new(text).style(dim()),
-                (false, false) => ListItem::new(format!("{text}  soon")).style(dim()),
+                (true, _) => (text, Style::default()),
+                (false, true) => (text, dim()),
+                (false, false) => (format!("{text}  soon"), dim()),
             }
         })
         .collect();
-    let list = List::new(items)
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("> ");
-    let mut state = ListState::default().with_selected(Some(app.menu));
-    let menu = center_rect(menu, (MENU_W, menu_h));
-    frame.render_stateful_widget(list, menu, &mut state);
 
     let mut recent_text =
         vec![Line::raw("Recent").style(Style::default().add_modifier(Modifier::BOLD))];
     if reads.is_empty() {
         recent_text.push(Line::raw("nothing yet").style(dim()));
     }
-    for (i, read) in reads.iter().enumerate() {
+    // Every row is padded to one width so the numbers and the marks line up in
+    // columns while the block stays centered.
+    let mark_w = reads.iter().map(|r| r.mark().len()).max().unwrap_or(0);
+    let room = usize::from(area.width).saturating_sub(3 + 2 + mark_w + 2);
+    let names: Vec<String> = reads
+        .iter()
+        .map(|r| clip(dir_name(&r.dir), room.min(RECENT_NAME)))
+        .collect();
+    let name_w = names
+        .iter()
+        .map(|n| Span::raw(n).width())
+        .max()
+        .unwrap_or(0);
+    for (i, (read, name)) in reads.iter().zip(names).enumerate() {
+        let pad = " ".repeat(name_w - Span::raw(&name).width());
         recent_text.push(Line::from(vec![
-            Span::raw(format!("{}  {}  ", i + 1, dir_name(&read.dir))),
-            Span::styled(read.mark(), dim()),
+            Span::raw(format!("{}  {name}{pad}  ", i + 1)),
+            Span::styled(format!("{:mark_w$}", read.mark()), dim()),
         ]));
     }
-    // Left-aligned with the menu, wider so folder names fit.
-    let recent = Rect {
-        x: menu.x,
-        width: RECENT_W.min(recent.right().saturating_sub(menu.x)),
-        ..recent
-    };
-    frame.render_widget(Paragraph::new(recent_text), recent);
+
+    let menu_w = labels.iter().map(|(t, _)| t.len()).max().unwrap_or(0) + GUTTER;
+    let menu = center_rect(menu, (cells(menu_w), menu_h));
+
+    let items: Vec<ListItem> = labels
+        .into_iter()
+        .map(|(t, style)| ListItem::new(t).style(style))
+        .collect();
+    let list = List::new(items)
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.menu));
+    frame.render_stateful_widget(list, menu, &mut state);
+    frame.render_widget(
+        Paragraph::new(recent_text).alignment(Alignment::Center),
+        recent,
+    );
 }
 
 /// A count as terminal cells, saturating instead of wrapping.
@@ -127,11 +145,29 @@ fn cells(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-/// Width of the dashboard menu column.
-const MENU_W: u16 = 24;
+/// Width of the menu's `> ` highlight symbol.
+const GUTTER: usize = 2;
 
-/// Width of the dashboard recent column.
-const RECENT_W: u16 = 48;
+/// Most cells a folder name takes in the dashboard's recent rows.
+const RECENT_NAME: usize = 40;
+
+/// `s` cut to at most `max` cells, ending in `…` when cut.
+fn clip(s: &str, max: usize) -> String {
+    if Span::raw(s).width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 1;
+    for c in s.chars() {
+        w += Span::raw(c.to_string()).width();
+        if w > max {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
 
 /// Style for marks, hints and entries that cannot be picked.
 fn dim() -> Style {
@@ -318,6 +354,42 @@ mod tests {
         let gap = |s: &str| row(s, "nothing yet") - row(s, "q  Quit");
         let tall = screen(100, 50);
         assert!(gap(&tall) > gap(&big), "{tall}");
+    }
+
+    #[test]
+    fn recent_lines_are_centered_and_clipped() {
+        let margins = |s: &str, needle: &str| {
+            let l = s.lines().find(|l| l.trim().starts_with(needle)).unwrap();
+            let t = l.trim_start();
+            (l.len() - t.len(), t.len() - t.trim_end().len())
+        };
+        let long = "Kono Subarashii Sekai ni Shukufuku wo Vol 01 (Digital) (danke)";
+        let mut history = History::default();
+        history.record(&std::path::Path::new("/lib").join(long), 3, 9);
+        history.record(std::path::Path::new("/lib/Short"), 11, 120);
+        let mut app = App::home(std::env::temp_dir(), Config::default(), history);
+        for w in [100, 50] {
+            let s = draw(&mut app, w, 30);
+            for needle in ["1  Short", "Recent"] {
+                let (l, r) = margins(&s, needle);
+                assert!(l.abs_diff(r) <= 1, "{needle}: {l} vs {r}\n{s}");
+            }
+            assert!(s.contains("…  p.4/9") && !s.contains("(danke)"), "{s}");
+            let col = |n: &str| s.lines().find_map(|l| l.find(n)).unwrap();
+            assert_eq!(col("1  Short"), col("2  Kono"), "{s}");
+            assert_eq!(
+                col("p.12/120") - col("1  Short"),
+                {
+                    let l = s.lines().find(|l| l.contains("2  Kono")).unwrap();
+                    l[..l.find("p.4/9").unwrap()].chars().count() - col("2  Kono")
+                },
+                "{s}"
+            );
+        }
+        assert_eq!(
+            margins(&draw(&mut app, 100, 30), "q  Quit").0,
+            margins(&screen(100, 30), "q  Quit").0
+        );
     }
 
     #[test]
