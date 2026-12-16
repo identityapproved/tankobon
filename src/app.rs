@@ -439,6 +439,8 @@ impl App {
             }
             KeyCode::Char('n' | ' ') => self.page_next(),
             KeyCode::Char('p') => self.page_prev(),
+            KeyCode::Char(']') => self.open_chapter(1, 0),
+            KeyCode::Char('[') => self.open_chapter(-1, 0),
             KeyCode::Home => self.goto_page(0),
             KeyCode::End => self.goto_page(self.images.len().saturating_sub(1)),
             KeyCode::Char('g') => {
@@ -579,15 +581,45 @@ impl App {
         self.rescan();
     }
 
+    /// Next page, rolling over into the next chapter at page 1.
     fn page_next(&mut self) {
         if self.page + 1 < self.images.len() {
             self.goto_page(self.page + 1);
+        } else {
+            self.open_chapter(1, 0);
         }
     }
 
+    /// Previous page, rolling back into the previous chapter's last page.
     fn page_prev(&mut self) {
         if self.page > 0 {
             self.goto_page(self.page - 1);
+        } else {
+            self.open_chapter(-1, usize::MAX);
+        }
+    }
+
+    /// The nearest sibling folder with pages, `step` places away in browse
+    /// order; none at the library root, so chapters never leave the library.
+    fn sibling(&self, step: isize) -> Option<PathBuf> {
+        if self.library_root.as_deref() == Some(self.cwd.as_path()) {
+            return None;
+        }
+        let dirs = scan::scan_dir(self.cwd.parent()?).dirs;
+        let mut i = dirs.iter().position(|d| *d == self.cwd)?;
+        while let Some(next) = i.checked_add_signed(step).filter(|&n| n < dirs.len()) {
+            i = next;
+            if !scan::scan_dir(&dirs[i]).images.is_empty() {
+                return Some(dirs[i].clone());
+            }
+        }
+        None
+    }
+
+    /// Open the chapter `step` folders away at `page` (clamped).
+    fn open_chapter(&mut self, step: isize, page: usize) {
+        if let Some(dir) = self.sibling(step) {
+            self.open_read(dir, page);
         }
     }
 
@@ -749,6 +781,59 @@ mod tests {
         assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.join("v2")));
         press(&mut app, KeyCode::Char('Q'));
         assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chapter_keys() {
+        let root = scan::fixture::tree(
+            "chapters",
+            &["ch1", "ch2", "ch3"],
+            &["ch1/1.png", "ch1/2.png", "ch3/1.png", "cover.png"],
+        );
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.join("ch1")));
+
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            (app.cwd.clone(), app.page),
+            (root.join("ch3"), 0),
+            "skips empty ch2"
+        );
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(
+            (app.cwd.clone(), app.page),
+            (root.join("ch1"), 1),
+            "last page"
+        );
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!((app.cwd.clone(), app.page), (root.join("ch3"), 0), "no ch4");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.cwd, root.join("ch3"));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!((app.cwd.clone(), app.page), (root.join("ch1"), 0));
+
+        let dirs: Vec<_> = app.history.reads().iter().map(|r| r.dir.clone()).collect();
+        assert_eq!(dirs, [root.join("ch1"), root.join("ch3")]);
+
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.clone()));
+        for c in [']', '[', 'n', 'p'] {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(
+            (app.cwd.clone(), app.page),
+            (root.clone(), 0),
+            "root has no chapters"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

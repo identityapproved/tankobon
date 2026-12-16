@@ -42,6 +42,10 @@ its page. Folders show `p.12/40` or `done` in the list. The history lives
 in `$XDG_STATE_HOME/tankobon/history.toml` (default
 `~/.local/state/tankobon/history.toml`).
 
+In View `]` and `[` jump to the next or previous chapter, the sibling
+folders in list order, and `n`/`p` roll over into them at a chapter's
+ends. Chapters stop at the library root.
+
 A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 `webp`, `gif`, `bmp`). Pages sort naturally, so `page2` comes before
 `page10`, and hidden files are skipped. Archives like CBZ are not read yet.
@@ -58,6 +62,7 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 | Setup | `j`/`k` move, `Enter` open, `h` up, `s` set library |
 | | `q`/`Esc` dashboard, `Q` quit |
 | View | `n`/`Space` next, `p` prev, `Home`/`End` first/last page |
+| | `]`/`[` next/prev chapter (sibling folder) |
 | | `hjkl` pan, `gg`/`G` top/bottom, `f` fit width/height |
 | | `+`/`-` zoom, `0` reset, `q`/`Esc` back, `Q` quit |
 

@@ -254,7 +254,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             app.cwd.display(),
         ),
         Mode::View => format!(
-            " VIEW  page {}/{}  fit:{} {}%  [n/p page, hjkl pan, f fit, +/- zoom, 0 reset, q back, Q quit]",
+            " VIEW  page {}/{}  fit:{} {}%  [n/p page, [/] chapter, hjkl pan, f fit, +/- zoom, 0 reset, q back, Q quit]",
             app.page + 1,
             app.images.len().max(1),
             app.view_fit.tag(),
