@@ -49,46 +49,18 @@ tankobon ~/manga/some-volume
 tankobon ~/manga/some-volume/012.png
 ```
 
-On first run it opens a picker at `$HOME`: move to your library directory
-and press `s` to save it. After that it starts on the dashboard, where `b`
-opens the library and `s` opens Options.
+On first run pick your library folder and press `s` to save it. A volume is
+just a folder of images (`jpg`, `jpeg`, `png`, `webp`, `gif`, `bmp`); CBZ is
+not read yet.
 
-`o` on the dashboard opens a browser for folders outside the library. It
-starts at `$HOME`, can climb up to `/`, and comes back to where U left it.
-A path on the command line opens straight into View: a folder at its saved
-page, an image at that page. A folder without pages opens in that browser.
+- picks up where U left off, per folder
+- bookmarks for pages and whole volumes
+- next/previous chapter without leaving the page
+- page preview beside the lists, from 100 columns
+- `o` opens folders outside the library
 
-On a terminal 100 columns or wider, the lists get a preview on the right
-half: the selected page, or the first page of the selected folder. A folder
-that only holds other folders shows no preview.
-
-Options changes the settings below live and saves them to `config.toml`
-right away: the preview, the fit a folder opens with, preloaded pages, max
-render edge, sixel gray levels and the graphics protocol (`auto` or forced).
-
-Lists remember their place like [yazi](https://github.com/sxyazi/yazi):
-the cursor goes back to where it was in every folder, `h` lands on the
-folder U came from, and Library and Open each reopen in the folder U left.
-
-It remembers the last page of every folder U read: `c` continues the
-newest one, the dashboard lists the last five (`1`-`5` open them), `r`
-shows the whole history, and opening a folder U read before jumps back to
-its page. Folders show `p.12/40` or `done` in the list. The history lives
-in `$XDG_STATE_HOME/tankobon/history.toml` (default
-`~/.local/state/tankobon/history.toml`).
-
-In View `m` bookmarks the page and `M` the whole volume; the same key
-removes it again. `m` on the dashboard lists them all, and the newest three
-show there too when the terminal is tall enough. Bookmarks never expire and
-live in `bookmarks.toml` next to the history.
-
-In View `]` and `[` jump to the next or previous chapter, the sibling
-folders in list order, and `n`/`p` roll over into them at a chapter's
-ends. Chapters stop at the library root.
-
-A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
-`webp`, `gif`, `bmp`). Pages sort naturally, so `page2` comes before
-`page10`, and hidden files are skipped. Archives like CBZ are not read yet.
+History and bookmarks live in `~/.local/state/tankobon/` (or
+`$XDG_STATE_HOME/tankobon/`).
 
 ## ( ･ω･)☞ Keys
 
