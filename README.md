@@ -61,6 +61,11 @@ its page. Folders show `p.12/40` or `done` in the list. The history lives
 in `$XDG_STATE_HOME/tankobon/history.toml` (default
 `~/.local/state/tankobon/history.toml`).
 
+In View `m` bookmarks the page and `M` the whole volume; the same key
+removes it again. `m` on the dashboard lists them all, and the newest three
+show there too when the terminal is tall enough. Bookmarks never expire and
+live in `bookmarks.toml` next to the history.
+
 In View `]` and `[` jump to the next or previous chapter, the sibling
 folders in list order, and `n`/`p` roll over into them at a chapter's
 ends. Chapters stop at the library root.
@@ -74,8 +79,10 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 | Mode | Keys |
 | --- | --- |
 | Dashboard | `j`/`k` move, `Enter`/`l` open, `c` continue, `b` library |
-| | `o` open any folder, `r` recent, `1`-`5` open a recent read, `q`/`Q` quit |
+| | `o` open any folder, `r` recent, `m` bookmarks, `s` options |
+| | `1`-`5` open a recent read, `q`/`Q` quit |
 | Recent | `j`/`k` move, `Enter`/`l` open, `q`/`Esc` dashboard, `Q` quit |
+| Bookmarks | same as Recent, `d` delete |
 | Browse | `j`/`k` move, `g`/`G` top/bottom, `Enter`/`l` open, `h` up |
 | | `q`/`Esc` dashboard, `Q` quit |
 | Open | same as Browse, but `h` climbs up to `/` |
@@ -85,6 +92,7 @@ A volume or chapter is just a folder of images (`jpg`, `jpeg`, `png`,
 | | `q`/`Esc` dashboard, `Q` quit |
 | View | `n`/`Space` next, `p` prev, `Home`/`End` first/last page |
 | | `]`/`[` next/prev chapter (sibling folder) |
+| | `m` bookmark page, `M` bookmark volume |
 | | `hjkl` pan, `gg`/`G` top/bottom, `f` fit width/height |
 | | `+`/`-` zoom, `0` reset, `q`/`Esc` back, `Q` quit |
 
@@ -209,6 +217,11 @@ TANKOBON_BENCH_IMG=~/manga/vol1/001.jpg \
 terminal never answered the graphics query. Start tankobon directly in a
 graphics-capable terminal rather than through tmux, a detached session or a
 pipe.
+
+For anything else run `tankobon --debug`: it logs the detected terminal,
+every decode and render with timings, and errors to
+`~/.local/state/tankobon/debug.log`, fresh each run. The log has your file
+paths in it, so look it over before sharing.
 
 ## ヾ(•∇•)ﾉ✧ License
 

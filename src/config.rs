@@ -1,7 +1,9 @@
 use std::path::PathBuf;
-use std::{env, fs, io};
+use std::{env, io};
 
 use serde::{Deserialize, Serialize};
+
+use crate::state;
 
 use crate::geometry::FitMode;
 
@@ -67,14 +69,9 @@ impl Config {
     /// Write the config to the file it was loaded from, creating its
     /// directory if needed.
     pub fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, text)
+        self.path
+            .as_ref()
+            .map_or(Ok(()), |path| state::write(path, self))
     }
 }
 
@@ -96,10 +93,7 @@ pub fn load() -> Config {
 }
 
 fn load_from(path: PathBuf) -> Config {
-    let mut cfg: Config = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut cfg: Config = state::read(&path);
     cfg.path = Some(path);
     cfg
 }
@@ -107,6 +101,7 @@ fn load_from(path: PathBuf) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn old_files_load_and_settings_round_trip() {

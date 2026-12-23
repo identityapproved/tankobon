@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::Instant;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageBuffer, RgbImage};
@@ -11,6 +12,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::sixel::Sixel;
 
+use crate::debug;
 use crate::geometry::Geometry;
 
 /// True when every sampled pixel has (near) equal channels. JPEG chroma noise
@@ -134,8 +136,17 @@ fn worker(picker: Picker, levels: u16, jobs: Receiver<(u64, Job)>, results: Send
             next = newer;
         }
         let (id, job) = next;
+        let start = Instant::now();
         let image = compose(cache.as_ref(), &job);
+        let px = (image.width(), image.height());
         let protocol = encoder.encode(image, job.cells, &job.source);
+        debug!(
+            "render {:?}: {px:?} px, {:?} cells in {} ms{}",
+            picker.protocol_type(),
+            job.cells,
+            start.elapsed().as_millis(),
+            if protocol.is_some() { "" } else { ", FAILED" }
+        );
         let done = Rendered {
             protocol,
             cells: job.cells,

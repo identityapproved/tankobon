@@ -5,7 +5,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 
+use crate::bookmarks::Bookmarks;
 use crate::config::Config;
+use crate::debug;
 use crate::geometry::{self, FitMode, Geometry};
 use crate::history::History;
 use crate::loader::Loader;
@@ -30,6 +32,8 @@ pub enum Mode {
     Setup,
     /// Full reading history.
     Recent,
+    /// Bookmarked pages and volumes.
+    Bookmarks,
     /// Free file browser for folders outside the library.
     Open,
     /// Settings, saved to the config as they change.
@@ -43,6 +47,7 @@ pub enum Action {
     Library,
     Open,
     Recent,
+    Bookmarks,
     Options,
     Quit,
 }
@@ -57,11 +62,15 @@ pub struct MenuItem {
 /// Recent reads the dashboard lists and opens with keys `1`..
 pub const DASHBOARD_RECENT: usize = 5;
 
+/// Newest bookmarks the dashboard lists when there is room.
+pub const DASHBOARD_BOOKMARKS: usize = 3;
+
 pub const MENU: &[MenuItem] = &[
     MenuItem::new(Action::Continue, 'c', "Continue"),
     MenuItem::new(Action::Library, 'b', "Library"),
     MenuItem::new(Action::Open, 'o', "Open"),
     MenuItem::new(Action::Recent, 'r', "Recent"),
+    MenuItem::new(Action::Bookmarks, 'm', "Bookmarks"),
     MenuItem::new(Action::Options, 's', "Options"),
     MenuItem::new(Action::Quit, 'q', "Quit"),
 ];
@@ -181,14 +190,16 @@ pub struct App {
     pub selected: usize,
     /// Selected row of `MENU` on the dashboard.
     pub menu: usize,
-    /// Selected row of the Recent screen.
-    pub recent: usize,
+    /// Selected row of the Recent or Bookmarks screen.
+    pub saved: usize,
     /// Selected row of the Options screen.
     pub option: usize,
-    /// Why the last settings save failed, shown in the status line.
+    /// Outcome of the last key, shown in the status line until the next one.
     pub notice: Option<String>,
     /// Where each folder was left; saved on leaving View and on quit.
     pub history: History,
+    /// Kept spots; saved on every change.
+    pub bookmarks: Bookmarks,
     /// Folder each list screen (Browse, Open) was left in, so it reopens
     /// there.
     left_in: HashMap<Mode, PathBuf>,
@@ -248,11 +259,12 @@ impl App {
             images: Vec::new(),
             selected: 0,
             menu: 0,
-            recent: 0,
+            saved: 0,
             option: 0,
             notice: None,
             settings_changed: false,
             history,
+            bookmarks: Bookmarks::default(),
             left_in: HashMap::new(),
             cursors: HashMap::new(),
             preview: Preview::default(),
@@ -394,12 +406,17 @@ impl App {
 
     /// Dispatch a key press to the handler for the current mode.
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.notice = None;
+        let before = self.mode;
         match self.mode {
             Mode::Dashboard => self.on_key_dashboard(key.code),
             Mode::Browse | Mode::Setup | Mode::Open => self.on_key_list(key.code),
-            Mode::Recent => self.on_key_recent(key.code),
+            Mode::Recent | Mode::Bookmarks => self.on_key_saved(key.code),
             Mode::View => self.on_key_view(key.code),
             Mode::Options => self.on_key_options(key.code),
+        }
+        if self.mode != before {
+            debug!("mode {before:?} -> {:?} on {:?}", self.mode, key.code);
         }
     }
 
@@ -468,9 +485,13 @@ impl App {
     }
 
     /// Whether `item` can be picked now: Continue and Recent need something
-    /// read.
+    /// read, Bookmarks something marked.
     pub fn menu_enabled(&self, item: &MenuItem) -> bool {
-        !(matches!(item.action, Action::Continue | Action::Recent) && self.history.is_empty())
+        match item.action {
+            Action::Continue | Action::Recent => !self.history.is_empty(),
+            Action::Bookmarks => !self.bookmarks.list().is_empty(),
+            _ => true,
+        }
     }
 
     /// Move the menu cursor off a disabled entry, to the first enabled one.
@@ -484,8 +505,12 @@ impl App {
         match action {
             Action::Continue => self.open_recent(0),
             Action::Recent => {
-                self.recent = 0;
+                self.saved = 0;
                 self.mode = Mode::Recent;
+            }
+            Action::Bookmarks => {
+                self.saved = 0;
+                self.mode = Mode::Bookmarks;
             }
             Action::Library => match self.library_root.clone() {
                 Some(root) => self.reopen(Mode::Browse, root),
@@ -497,23 +522,72 @@ impl App {
         }
     }
 
-    fn on_key_recent(&mut self, code: KeyCode) {
-        let last = self.history.reads().len().saturating_sub(1);
+    /// Recent and Bookmarks share list keys; Bookmarks adds `d` to delete.
+    fn on_key_saved(&mut self, code: KeyCode) {
+        let last = self.saved_len().saturating_sub(1);
         match code {
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Dashboard,
-            KeyCode::Char('j') | KeyCode::Down => self.recent = (self.recent + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => self.recent = self.recent.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => self.recent = 0,
-            KeyCode::Char('G') | KeyCode::End => self.recent = last,
+            KeyCode::Char('j') | KeyCode::Down => self.saved = (self.saved + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => self.saved = self.saved.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.saved = 0,
+            KeyCode::Char('G') | KeyCode::End => self.saved = last,
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                self.open_recent(self.recent);
-                self.recent = self
-                    .recent
-                    .min(self.history.reads().len().saturating_sub(1));
+                if self.mode == Mode::Bookmarks {
+                    self.open_bookmark(self.saved);
+                } else {
+                    self.open_recent(self.saved);
+                }
+            }
+            KeyCode::Char('d') if self.mode == Mode::Bookmarks => {
+                self.bookmarks.remove(self.saved);
+                self.save_bookmarks("bookmark removed".to_string());
             }
             _ => {}
         }
+        // Opening or deleting may have shortened the list.
+        self.saved = self.saved.min(self.saved_len().saturating_sub(1));
+    }
+
+    /// Rows of the saved list on screen, Recent or Bookmarks.
+    fn saved_len(&self) -> usize {
+        if self.mode == Mode::Bookmarks {
+            self.bookmarks.list().len()
+        } else {
+            self.history.reads().len()
+        }
+    }
+
+    /// Open the `i`th bookmark. One whose folder is gone stays listed: the
+    /// drive may just not be mounted.
+    fn open_bookmark(&mut self, i: usize) {
+        let Some(mark) = self.bookmarks.list().get(i).cloned() else {
+            return;
+        };
+        // Checked first: open_read forgets the history of a missing folder.
+        if !mark.dir.is_dir() || !self.open_read(mark.dir.clone(), mark.page.unwrap_or(0)) {
+            self.notice = Some(format!("no pages in {}", mark.dir.display()));
+        }
+    }
+
+    /// Set or clear the bookmark on `page` of the open volume (`None`: on the
+    /// volume itself).
+    fn toggle_bookmark(&mut self, page: Option<usize>) {
+        let set = self.bookmarks.toggle(&self.cwd, page);
+        self.save_bookmarks(match (set, page) {
+            (true, Some(p)) => format!("bookmarked p.{}", p + 1),
+            (true, None) => "bookmarked volume".to_string(),
+            (false, _) => "bookmark removed".to_string(),
+        });
+    }
+
+    /// Save after a change, reporting `done` or why it failed.
+    fn save_bookmarks(&mut self, done: String) {
+        self.notice = Some(match self.bookmarks.save() {
+            Ok(()) => done,
+            Err(e) => format!("not saved: {e}"),
+        });
+        self.menu_fix();
     }
 
     /// Open the `i`th most recent read, if there is one.
@@ -565,6 +639,12 @@ impl App {
     /// Save the changed config and push it into the running state; `main`
     /// rebuilds its renderers on `take_settings_changed`.
     fn apply_settings(&mut self) {
+        let setting = &SETTINGS[self.option];
+        debug!(
+            "setting {} = {}",
+            setting.label,
+            (setting.get)(&self.config)
+        );
         self.notice = self.config.save().err().map(|e| format!("not saved: {e}"));
         let cap = self.config.render_max_edge;
         for pane in [&mut self.view, &mut self.preview.pane] {
@@ -635,6 +715,8 @@ impl App {
             }
             KeyCode::Char('n' | ' ') => self.page_next(),
             KeyCode::Char('p') => self.page_prev(),
+            KeyCode::Char('m') => self.toggle_bookmark(Some(self.page)),
+            KeyCode::Char('M') => self.toggle_bookmark(None),
             KeyCode::Char(']') => self.open_chapter(1, 0),
             KeyCode::Char('[') => self.open_chapter(-1, 0),
             KeyCode::Home => self.goto_page(0),
@@ -763,6 +845,12 @@ impl App {
             self.cursors.insert(self.cwd.clone(), entry.path.clone());
         }
         let left = std::mem::replace(&mut self.cwd, dir);
+        debug!(
+            "folder {}: {} entries, {} pages",
+            self.cwd.display(),
+            listing.dirs.len() + listing.images.len(),
+            listing.images.len()
+        );
         self.dir_changed = true;
         // Page indices repeat across directories: forget renders of the old one.
         self.view.shown = None;
@@ -861,6 +949,7 @@ pub fn home_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bookmarks::Bookmark;
     use ratatui::crossterm::event::KeyModifiers;
 
     fn press(app: &mut App, code: KeyCode) {
@@ -1009,7 +1098,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.mode, Mode::Recent, "missing folder does not open");
         assert!(app.history.get(&root.join("gone")).is_none());
-        assert_eq!(app.recent, 1);
+        assert_eq!(app.saved, 1);
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('l'));
         assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.join("v2")));
@@ -1246,6 +1335,53 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.mode, app.view_fit), (Mode::View, FitMode::Width));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bookmarks_set_open_and_delete() {
+        let root = scan::fixture::tree("bookmarks", &["v"], &["v/1.png", "v/2.png", "v/3.png"]);
+        let vol = root.join("v");
+        let mut app = App::home(root.clone(), Config::default(), History::default());
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.mode, Mode::Dashboard, "no bookmarks yet");
+
+        app.open_path(&vol.join("2.png"));
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.notice.as_deref(), Some("bookmarked p.2"));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.notice, None, "next key clears the notice");
+        press(&mut app, KeyCode::Char('M'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+
+        press(&mut app, KeyCode::Char('m'));
+        let marks: Vec<_> = app.bookmarks.list().iter().map(Bookmark::mark).collect();
+        assert_eq!(
+            (app.mode, marks),
+            (Mode::Bookmarks, vec!["volume".into(), "p.2".into()])
+        );
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            (app.mode, app.page),
+            (Mode::View, 1),
+            "not the last read page"
+        );
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.bookmarks.list().len(), 1, "m again removes it");
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+
+        std::fs::remove_dir_all(&vol).unwrap();
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.mode, app.bookmarks.list().len()), (Mode::Bookmarks, 1));
+        assert!(app.notice.is_some() && app.history.get(&vol).is_some());
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.bookmarks.list().is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Bookmarks, "empty list ignores Enter");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

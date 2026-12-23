@@ -1,7 +1,9 @@
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
+
+use crate::state;
 
 /// Most folders kept; the oldest read falls off.
 const MAX_READS: usize = 50;
@@ -42,44 +44,25 @@ pub struct History {
     path: Option<PathBuf>,
 }
 
-/// Directory holding tankobon's state, honoring `$XDG_STATE_HOME`.
-fn state_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("tankobon")
-    } else if let Some(home) = env::var_os("HOME") {
-        PathBuf::from(home).join(".local/state/tankobon")
-    } else {
-        PathBuf::from(".local/state/tankobon")
-    }
-}
-
 impl History {
     /// Load from the default state file.
     pub fn load() -> Self {
-        Self::load_from(state_dir().join("history.toml"))
+        Self::load_from(state::state_dir().join("history.toml"))
     }
 
     /// Load from `path`. A missing or unparseable file yields an empty history
     /// that still saves to `path`.
     pub fn load_from(path: PathBuf) -> Self {
-        let mut history: Self = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut history: Self = state::read(&path);
         history.path = Some(path);
         history
     }
 
     /// Write to the file it was loaded from, creating its directory.
     pub fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, text)
+        self.path
+            .as_ref()
+            .map_or(Ok(()), |path| state::write(path, self))
     }
 
     pub fn reads(&self) -> &[Read] {
@@ -118,6 +101,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, fs};
 
     #[test]
     fn record_moves_to_front_caps_and_keeps_done() {

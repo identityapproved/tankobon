@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
@@ -7,7 +9,7 @@ use ratatui::{
 };
 use ratatui_image::Image;
 
-use crate::app::{App, DASHBOARD_RECENT, MENU, Mode, Pane};
+use crate::app::{App, DASHBOARD_BOOKMARKS, DASHBOARD_RECENT, MENU, Mode, Pane};
 use crate::options::SETTINGS;
 use crate::scan::{self, Entry, EntryKind};
 
@@ -61,7 +63,16 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Browse => render_list(frame, app, body, " tankobon "),
         Mode::Setup => render_list(frame, app, body, " pick library "),
         Mode::Open => render_list(frame, app, body, " open "),
-        Mode::Recent => render_recent(frame, app, body),
+        Mode::Recent => {
+            let reads = app.history.reads().iter();
+            let rows = reads.map(|r| (r.dir.as_path(), r.mark()));
+            render_saved(frame, body, " recent ", rows, app.saved);
+        }
+        Mode::Bookmarks => {
+            let marks = app.bookmarks.list().iter();
+            let rows = marks.map(|b| (b.dir.as_path(), b.mark()));
+            render_saved(frame, body, " bookmarks ", rows, app.saved);
+        }
         Mode::View => render_view(frame, app, body),
         Mode::Options => render_options(frame, app, body),
     }
@@ -96,13 +107,18 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
             |(art, w)| (art.into_iter().map(Line::raw).collect(), w),
         );
 
-    let [head, menu, recent] = Layout::vertical([
-        Constraint::Length(cells(title.len())),
-        Constraint::Length(menu_h),
-        Constraint::Length(recent_h),
-    ])
-    .flex(Flex::SpaceAround)
-    .areas(area);
+    // Bookmarks only fill height the rest leaves over.
+    let marks = app.bookmarks.list();
+    let marks = &marks[..marks.len().min(DASHBOARD_BOOKMARKS)];
+    let mut heights = vec![cells(title.len()), menu_h, recent_h];
+    let marks_h = 1 + cells(marks.len());
+    if !marks.is_empty() && area.height >= heights.iter().sum::<u16>() + marks_h + 3 {
+        heights.push(marks_h);
+    }
+    let sections = Layout::vertical(heights.into_iter().map(Constraint::Length))
+        .flex(Flex::SpaceAround)
+        .split(area);
+    let (head, menu, recent) = (sections[0], sections[1], sections[2]);
 
     frame.render_widget(
         Paragraph::new(title),
@@ -122,31 +138,12 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut recent_text =
-        vec![Line::raw("Recent").style(Style::default().add_modifier(Modifier::BOLD))];
-    if reads.is_empty() {
-        recent_text.push(Line::raw("nothing yet").style(dim()));
-    }
-    // Every row is padded to one width so the numbers and the marks line up in
-    // columns while the block stays centered.
-    let mark_w = reads.iter().map(|r| r.mark().len()).max().unwrap_or(0);
-    let room = usize::from(area.width).saturating_sub(3 + 2 + mark_w + 2);
-    let names: Vec<String> = reads
+    let recent_rows = reads
         .iter()
-        .map(|r| clip(dir_name(&r.dir), room.min(RECENT_NAME)))
+        .enumerate()
+        .map(|(i, r)| (format!("{}  ", i + 1), r.dir.as_path(), r.mark()))
         .collect();
-    let name_w = names
-        .iter()
-        .map(|n| Span::raw(n).width())
-        .max()
-        .unwrap_or(0);
-    for (i, (read, name)) in reads.iter().zip(names).enumerate() {
-        let pad = " ".repeat(name_w - Span::raw(&name).width());
-        recent_text.push(Line::from(vec![
-            Span::raw(format!("{}  {name}{pad}  ", i + 1)),
-            Span::styled(format!("{:mark_w$}", read.mark()), dim()),
-        ]));
-    }
+    let recent_text = saved_section("Recent", recent_rows, area.width);
 
     let menu_w = labels.iter().map(|(t, _)| t.len()).max().unwrap_or(0) + GUTTER;
     let menu = center_rect(menu, (cells(menu_w), menu_h));
@@ -164,6 +161,48 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(recent_text).alignment(Alignment::Center),
         recent,
     );
+    if let Some(&section) = sections.get(3) {
+        let rows = marks
+            .iter()
+            .map(|b| (String::new(), b.dir.as_path(), b.mark()))
+            .collect();
+        let text = saved_section("Bookmarks", rows, area.width);
+        frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), section);
+    }
+}
+
+/// A dashboard section: bold `title`, then `(number, folder, mark)` rows.
+/// Every row is padded to one width so numbers and marks line up in columns
+/// while the block stays centered.
+fn saved_section(
+    title: &'static str,
+    rows: Vec<(String, &Path, String)>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut text = vec![Line::raw(title).style(Style::default().add_modifier(Modifier::BOLD))];
+    if rows.is_empty() {
+        text.push(Line::raw("nothing yet").style(dim()));
+    }
+    let num_w = rows.iter().map(|(num, ..)| num.len()).max().unwrap_or(0);
+    let mark_w = rows.iter().map(|(.., mark)| mark.len()).max().unwrap_or(0);
+    let room = usize::from(width).saturating_sub(num_w + 2 + mark_w + 2);
+    let names: Vec<String> = rows
+        .iter()
+        .map(|(_, dir, _)| clip(dir_name(dir), room.min(RECENT_NAME)))
+        .collect();
+    let name_w = names
+        .iter()
+        .map(|n| Span::raw(n).width())
+        .max()
+        .unwrap_or(0);
+    for ((num, _, mark), name) in rows.into_iter().zip(names) {
+        let pad = " ".repeat(name_w - Span::raw(&name).width());
+        text.push(Line::from(vec![
+            Span::raw(format!("{num}{name}{pad}  ")),
+            Span::styled(format!("{mark:mark_w$}"), dim()),
+        ]));
+    }
+    text
 }
 
 /// A count as terminal cells, saturating instead of wrapping.
@@ -201,7 +240,7 @@ fn dim() -> Style {
 }
 
 /// Folder name for display.
-fn dir_name(dir: &std::path::Path) -> &str {
+fn dir_name(dir: &Path) -> &str {
     scan::file_name(dir).unwrap_or("<?>")
 }
 
@@ -244,24 +283,26 @@ fn render_options(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Full reading history, newest first, with each folder's progress.
-fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .history
-        .reads()
-        .iter()
-        .map(|read| {
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{}  ", dir_name(&read.dir))),
-                Span::styled(read.mark(), dim()),
-            ]))
-        })
-        .collect();
+/// A full-screen list of saved spots, Recent or Bookmarks: folder names with
+/// their dimmed marks.
+fn render_saved<'a>(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    rows: impl Iterator<Item = (&'a Path, String)>,
+    selected: usize,
+) {
+    let items = rows.map(|(dir, mark)| {
+        ListItem::new(Line::from(vec![
+            Span::raw(format!("{}  ", dir_name(dir))),
+            Span::styled(mark, dim()),
+        ]))
+    });
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" recent "))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
-    let mut state = ListState::default().with_selected(Some(app.recent));
+    let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -355,9 +396,9 @@ fn center_rect(area: Rect, cells: (u16, u16)) -> Rect {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     let status = match app.mode {
+        _ if app.notice.is_some() => format!(" {}", app.notice.as_deref().unwrap_or_default()),
         Mode::Dashboard => {
-            " HOME  [j/k move, Enter open, c continue, b library, o open, r recent, 1-5 recent, Q quit]"
-                .to_string()
+            " HOME  [j/k move, Enter or its key opens, 1-5 open a recent read, Q quit]".to_string()
         }
         Mode::Recent => format!(
             " RECENT  {} read(s)  [j/k move, Enter open, q home, Q quit]",
@@ -365,20 +406,25 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Mode::Browse | Mode::Open => format!(
             " {}  {}  {} item(s)  [j/k move, Enter open, h up, q home, Q quit]",
-            if app.mode == Mode::Open { "OPEN" } else { "BROWSE" },
+            if app.mode == Mode::Open {
+                "OPEN"
+            } else {
+                "BROWSE"
+            },
             app.cwd.display(),
             app.len(),
         ),
-        Mode::Options => match &app.notice {
-            Some(notice) => format!(" OPTIONS  {notice}"),
-            None => " OPTIONS  [j/k move, h/l change, r reset, q home, Q quit]".to_string(),
-        },
+        Mode::Options => " OPTIONS  [j/k move, h/l change, r reset, q home, Q quit]".to_string(),
+        Mode::Bookmarks => format!(
+            " BOOKMARKS  {}  [j/k move, Enter open, d delete, q home, Q quit]",
+            app.bookmarks.list().len(),
+        ),
         Mode::Setup => format!(
             " SETUP  {}  [j/k move, Enter open, h up, s set library, q home, Q quit]",
             app.cwd.display(),
         ),
         Mode::View => format!(
-            " VIEW  page {}/{}  fit:{} {}%  [n/p page, [/] chapter, hjkl pan, f fit, +/- zoom, 0 reset, q back, Q quit]",
+            " VIEW  page {}/{}  fit:{} {}%  [n/p page, [/] chapter, m/M bookmark, hjkl pan, f fit, +/- zoom, 0 reset, q back, Q quit]",
             app.page + 1,
             app.images.len().max(1),
             app.view_fit.tag(),
@@ -455,6 +501,40 @@ mod tests {
         assert!(s.contains("Graphics            auto"), "{s}");
         assert!(s.contains("how a newly opened folder fits pages"), "{s}");
         assert!(s.contains("OPTIONS  [j/k move"), "{s}");
+    }
+
+    #[test]
+    fn bookmarks_on_the_dashboard_and_their_screen() {
+        let mut app = App::home(std::env::temp_dir(), Config::default(), History::default());
+        assert!(
+            !draw(&mut app, 100, 40)
+                .lines()
+                .any(|l| l.trim() == "Bookmarks")
+        );
+        for page in [Some(0), Some(11), Some(2), None] {
+            app.bookmarks.toggle(Path::new("/lib/Vol 03"), page);
+        }
+        let s = draw(&mut app, 100, 40);
+        let title = s.lines().position(|l| l.trim() == "Bookmarks").unwrap();
+        let rows: Vec<_> = s.lines().skip(title + 1).take(4).map(str::trim).collect();
+        assert_eq!(
+            rows,
+            ["Vol 03  volume", "Vol 03  p.3", "Vol 03  p.12", ""],
+            "{s}"
+        );
+        let low = draw(&mut app, 100, 20);
+        assert!(!low.lines().any(|l| l.trim() == "Bookmarks"), "{low}");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        let s = draw(&mut app, 100, 20);
+        assert!(
+            s.contains("> Vol 03  volume") && s.contains("Vol 03  p.1 "),
+            "{s}"
+        );
+        assert!(s.contains("BOOKMARKS  4  "), "{s}");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let s = draw(&mut app, 100, 20);
+        assert!(s.contains(" no pages in /lib/Vol 03"), "{s}");
     }
 
     #[test]

@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
-use image::DynamicImage;
+use image::{DynamicImage, ImageError, ImageReader};
+
+use crate::debug;
 
 /// A page decode request handed to the worker thread.
 struct Request {
@@ -66,14 +69,20 @@ impl Loader {
                         req = newer;
                     }
                 }
-                let image = image::ImageReader::open(&req.path)
-                    .ok()
-                    .and_then(|reader| reader.decode().ok())
+                let start = Instant::now();
+                let image = ImageReader::open(&req.path)
+                    .map_err(ImageError::from)
+                    .and_then(ImageReader::decode)
                     .map(|img| Arc::new(crate::render::normalize(img)));
+                let (path, ms) = (req.path.display(), start.elapsed().as_millis());
+                match &image {
+                    Ok(i) => debug!("decode {path}: {}x{} in {ms} ms", i.width(), i.height()),
+                    Err(e) => debug!("decode {path}: failed in {ms} ms: {e}"),
+                }
                 let decoded = Decoded {
                     epoch: req.epoch,
                     index: req.index,
-                    image,
+                    image: image.ok(),
                 };
                 if res_tx.send(decoded).is_err() {
                     break;

@@ -1,5 +1,7 @@
 mod app;
+mod bookmarks;
 mod config;
+mod debug;
 mod geometry;
 mod history;
 mod loader;
@@ -8,6 +10,7 @@ mod render;
 mod resample;
 mod scan;
 mod sixel;
+mod state;
 mod ui;
 
 use std::path::PathBuf;
@@ -19,39 +22,42 @@ use ratatui::layout::Rect;
 use ratatui_image::picker::{Picker, ProtocolType};
 
 use crate::app::{App, Mode, home_dir};
+use crate::bookmarks::Bookmarks;
 use crate::config::{Config, Graphics};
 use crate::loader::Loader;
 use crate::render::Renderer;
 
-const USAGE: &str = "usage: tankobon [PATH]
+const USAGE: &str = "usage: tankobon [--debug] [PATH]
        tankobon -h | --help | -V | --version
 
-PATH is a folder of pages or one page to open; without it the dashboard opens.";
+PATH is a folder of pages or one page to open; without it the dashboard opens.
+--debug writes a log for bug hunting and prints where it is on exit.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
-    Run(Option<PathBuf>),
+    Run { path: Option<PathBuf>, debug: bool },
     Help,
     Version,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-    let mut path = None;
+    let (mut path, mut debug) = (None, false);
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
+            "--debug" => debug = true,
             s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
             _ if path.is_some() => return Err("only one PATH is accepted".to_string()),
             _ => path = Some(PathBuf::from(arg)),
         }
     }
-    Ok(Cli::Run(path))
+    Ok(Cli::Run { path, debug })
 }
 
 fn main() -> std::io::Result<()> {
-    let path = match parse_args(std::env::args().skip(1)) {
+    let (path, debug) = match parse_args(std::env::args().skip(1)) {
         Ok(Cli::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -60,7 +66,7 @@ fn main() -> std::io::Result<()> {
             println!("tankobon {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Ok(Cli::Run(path)) => path,
+        Ok(Cli::Run { path, debug }) => (path, debug),
         Err(e) => exit_usage(&e),
     };
     let path = path.map(|p| {
@@ -68,23 +74,50 @@ fn main() -> std::io::Result<()> {
             .unwrap_or_else(|e| exit_usage(&format!("{}: {e}", p.display())))
     });
 
+    // Before anything is loaded, so a bad config or state file is logged too.
+    let log = debug.then(|| state::state_dir().join("debug.log"));
+    if let Some(log) = &log {
+        if let Err(e) = debug::init(log) {
+            eprintln!("tankobon: cannot write {}: {e}", log.display());
+            std::process::exit(1);
+        }
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        debug!("tankobon {} {args:?}", env!("CARGO_PKG_VERSION"));
+    }
+
     // Start from the persisted library; with none configured yet, drop into the
     // first-run picker rooted at $HOME so the user can choose and save one.
     let cfg = config::load();
+    debug!("{cfg:?}");
     let history = history::History::load();
     let mut app = match cfg.library.clone() {
         Some(library) => App::home(library, cfg, history),
         None => App::setup(home_dir(), cfg, history),
     };
+    app.bookmarks = Bookmarks::load();
     if let Some(path) = path {
         app.open_path(&path);
     }
+    debug!("start in {:?}, {}", app.mode, app.cwd.display());
 
     // ratatui::init() enables raw mode + alternate screen and installs a
     // panic hook that restores the terminal, so a panic won't wreck the shell.
     let mut terminal = ratatui::init();
+    if debug {
+        let restore = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            debug!("{info}");
+            restore(info);
+        }));
+    }
     let result = run(&mut terminal, app);
     ratatui::restore();
+    if let Err(e) = &result {
+        debug!("exit: {e}");
+    }
+    if let Some(log) = &log {
+        eprintln!("debug log: {}", log.display());
+    }
     result
 }
 
@@ -98,6 +131,12 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
     // Query the terminal (now in raw mode) for font size + graphics protocol.
     let picker = Picker::from_query_stdio().map_err(std::io::Error::other)?;
     let font = picker.font_size();
+    debug!(
+        "terminal: {:?} detected, font {font:?} px, tmux {}, TERM {:?}",
+        picker.protocol_type(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("TERM").unwrap_or_default()
+    );
     let mut renderer = new_renderer(picker, app.config());
     let mut loader = Loader::new();
     let mut preview_renderer = new_renderer(picker, app.config());
@@ -228,11 +267,14 @@ mod tests {
 
     #[test]
     fn parses_args() {
-        assert_eq!(parse(&[]), Ok(Cli::Run(None)));
-        assert_eq!(
-            parse(&["vol 1"]),
-            Ok(Cli::Run(Some(PathBuf::from("vol 1"))))
-        );
+        let run = |path: Option<&str>, debug| {
+            let path = path.map(PathBuf::from);
+            Ok(Cli::Run { path, debug })
+        };
+        assert_eq!(parse(&[]), run(None, false));
+        assert_eq!(parse(&["vol 1"]), run(Some("vol 1"), false));
+        assert_eq!(parse(&["--debug"]), run(None, true));
+        assert_eq!(parse(&["vol 1", "--debug"]), run(Some("vol 1"), true));
         assert_eq!(parse(&["x", "--help"]), Ok(Cli::Help));
         assert_eq!(parse(&["-V"]), Ok(Cli::Version));
         assert_eq!(parse(&["-x"]), Err("unknown option: -x".to_string()));
