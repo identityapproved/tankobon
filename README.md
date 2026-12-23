@@ -11,11 +11,11 @@ pages and read them with vim-style keys, fit, zoom and pan.
 ## (≧▽≦) Preview
 
 <div align="center">
-	<img src="assets/library.png" alt="library list with a colour cover in the preview pane" width="800" />
+	<img src="assets/dashboard.png" alt="dashboard with recent reads and bookmarks" width="49%" />
+	<img src="assets/options.png" alt="options screen" width="49%" />
 	<br />
-	<img src="assets/page.png" alt="black-and-white page in the preview pane" width="32%" />
-	<img src="assets/dashboard.png" alt="dashboard with recent reads and bookmarks" width="32%" />
-	<img src="assets/options.png" alt="options screen" width="32%" />
+	<img src="assets/library.png" alt="library list with a colour cover in the preview pane" width="49%" />
+	<img src="assets/page.png" alt="black-and-white page in the preview pane" width="49%" />
 </div>
 
 The manga is *Ubunchu!* by [Hiroshi Seo](https://seotch.wordpress.com/ubunchu/),
