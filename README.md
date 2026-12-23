@@ -8,6 +8,22 @@ The name comes from *tankōbon* (単行本), the Japanese term for a collected
 single-volume edition. Point it at a library directory, open a folder of
 pages and read them with vim-style keys, fit, zoom and pan.
 
+## (≧▽≦) Preview
+
+<div align="center">
+	<img src="assets/library.png" alt="library list with a colour cover in the preview pane" width="800" />
+	<br />
+	<img src="assets/page.png" alt="black-and-white page in the preview pane" width="32%" />
+	<img src="assets/dashboard.png" alt="dashboard with recent reads and bookmarks" width="32%" />
+	<img src="assets/options.png" alt="options screen" width="32%" />
+</div>
+
+The manga is *Ubunchu!* by [Hiroshi Seo](https://seotch.wordpress.com/ubunchu/),
+published by ASCII MEDIA WORKS Inc. and licensed
+[CC BY-NC 3.0](https://creativecommons.org/licenses/by-nc/3.0/). Chapter 8 in
+English: translation Jason Moofang, TL check Anton Ekblad, SySy and Vince
+Cheng, typesetting Vince Cheng.
+
 ## ( 乂˙-˙) Scope
 
 tankobon reads local libraries only. Fetching or reading from websites,
@@ -225,4 +241,6 @@ paths in it, so look it over before sharing.
 
 ## ヾ(•∇•)ﾉ✧ License
 
-Apache-2.0. Check the [LICENSE](LICENSE) file for more details.
+Apache-2.0. Check the [LICENSE](LICENSE) file for more details. The manga
+in the `assets/library.png` and `assets/page.png` screenshots is not covered
+by it and stays CC BY-NC 3.0, credited under Preview above.
