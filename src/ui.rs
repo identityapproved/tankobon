@@ -65,8 +65,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Open => render_list(frame, app, body, " open "),
         Mode::Recent => {
             let list = render_preview(frame, app, body);
-            let reads = app.history.reads().iter();
-            let rows = reads.map(|r| (r.dir.as_path(), r.mark()));
+            let reads = app.reads(Mode::Recent);
+            let rows = reads.map(|r| (r.dir.as_path(), r.place()));
             render_saved(frame, list, " recent ", rows, app.saved);
         }
         Mode::Bookmarks => {
@@ -86,7 +86,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 /// title, so it is never cut or wrapped.
 fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     let menu_h = cells(MENU.len());
-    let reads = &app.history.reads()[..app.history.reads().len().min(DASHBOARD_RECENT)];
+    let reads: Vec<_> = app.reads(Mode::Dashboard).take(DASHBOARD_RECENT).collect();
     let recent_h = 1 + cells(reads.len().max(1));
     let fits = |art: &[&str], w: u16| {
         area.width >= w && area.height >= cells(art.len()) + menu_h + recent_h + 2
@@ -142,9 +142,14 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
     let recent_rows = reads
         .iter()
         .enumerate()
-        .map(|(i, r)| (format!("{}  ", i + 1), r.dir.as_path(), r.mark()))
+        .map(|(i, r)| (format!("{}  ", i + 1), r.dir.as_path(), r.place()))
         .collect();
-    let recent_text = saved_section("Recent", recent_rows, area.width);
+    let none = if app.history.is_empty() {
+        "nothing yet"
+    } else {
+        "all done"
+    };
+    let recent_text = saved_section("Recent", recent_rows, none, area.width);
 
     let menu_w = labels.iter().map(|(t, _)| t.len()).max().unwrap_or(0) + GUTTER;
     let menu = center_rect(menu, (cells(menu_w), menu_h));
@@ -167,22 +172,23 @@ fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|b| (String::new(), b.dir.as_path(), b.mark()))
             .collect();
-        let text = saved_section("Bookmarks", rows, area.width);
+        let text = saved_section("Bookmarks", rows, "nothing yet", area.width);
         frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), section);
     }
 }
 
 /// A dashboard section: bold `title`, then `(number, folder, mark)` rows.
 /// Every row is padded to one width so numbers and marks line up in columns
-/// while the block stays centered.
+/// while the block stays centered. `none` stands in for no rows.
 fn saved_section(
     title: &'static str,
     rows: Vec<(String, &Path, String)>,
+    none: &'static str,
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut text = vec![Line::raw(title).style(Style::default().add_modifier(Modifier::BOLD))];
     if rows.is_empty() {
-        text.push(Line::raw("nothing yet").style(dim()));
+        text.push(Line::raw(none).style(dim()));
     }
     let num_w = rows.iter().map(|(num, ..)| num.len()).max().unwrap_or(0);
     let mark_w = rows.iter().map(|(.., mark)| mark.len()).max().unwrap_or(0);
@@ -411,7 +417,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         }
         Mode::Recent => format!(
             " RECENT  {} read(s)  [j/k move, Enter open, q home, Q quit]",
-            app.history.reads().len(),
+            app.reads(Mode::Recent).count(),
         ),
         Mode::Browse | Mode::Open => format!(
             " {}  {}  {} item(s)  [j/k move, Enter open, h up, q home, Q quit]",
@@ -628,6 +634,23 @@ mod tests {
         history.record(&root.join("Vol 01"), 11, 40);
         history.record(&root.join("Vol 02"), 39, 40);
         let mut app = App::home(root.clone(), Config::default(), history);
+
+        let home = draw(&mut app, 100, 40);
+        assert!(
+            home.contains("1  Vol 01  p.12/40") && !home.contains("Vol 02"),
+            "{home}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        for _ in SETTINGS {
+            app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        let options = draw(&mut app, 100, 20);
+        assert!(
+            options.contains("> Auto-remove done    everywhere"),
+            "{options}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
 
         let home = draw(&mut app, 100, 40);
         assert!(

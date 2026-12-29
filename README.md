@@ -54,6 +54,7 @@ just a folder of images (`jpg`, `jpeg`, `png`, `webp`, `gif`, `bmp`); CBZ is
 not read yet.
 
 - picks up where U left off, per folder
+- finished reads drop off the recent lists (Options can turn it off)
 - bookmarks for pages and whole volumes
 - next/previous chapter without leaving the page
 - page preview beside the lists, from 100 columns
@@ -101,6 +102,7 @@ preview = true
 fit = "height"       # or "width"
 preload = 2          # pages decoded ahead and behind
 protocol = "sixel"   # unset = detect; kitty, iterm2, halfblocks
+remove_done = "all"  # finished reads leave recent lists; "home", "off"
 ```
 
 The picker writes `library` for U. A broken file falls back to defaults

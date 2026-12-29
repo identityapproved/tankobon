@@ -6,10 +6,10 @@ use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 
 use crate::bookmarks::Bookmarks;
-use crate::config::Config;
+use crate::config::{Config, RemoveDone};
 use crate::debug;
 use crate::geometry::{self, FitMode, Geometry};
-use crate::history::History;
+use crate::history::{History, Read};
 use crate::loader::Loader;
 use crate::options::SETTINGS;
 use crate::render::{Job, Rendered, Renderer};
@@ -30,7 +30,7 @@ pub enum Mode {
     View,
     /// First-run picker: free filesystem navigation to choose the library root.
     Setup,
-    /// Full reading history.
+    /// Reading history, less what `remove_done` drops.
     Recent,
     /// Bookmarked pages and volumes.
     Bookmarks,
@@ -351,7 +351,7 @@ impl App {
     /// can restart the decode of `preview.path`.
     pub fn sync_preview(&mut self) -> bool {
         let (key, is_image) = if self.mode == Mode::Recent {
-            let read = self.history.reads().get(self.saved);
+            let read = self.reads(Mode::Recent).nth(self.saved);
             (read.map(|r| (r.dir.clone(), Some(r.page))), false)
         } else {
             let entry = self.entries.get(self.selected);
@@ -417,6 +417,18 @@ impl App {
         self.images.is_empty()
     }
 
+    /// Reads listed on `screen` (Dashboard or Recent), newest first, without
+    /// the finished ones where `remove_done` drops them.
+    pub fn reads(&self, screen: Mode) -> impl Iterator<Item = &Read> {
+        let drop_done = match self.config.remove_done() {
+            RemoveDone::All => true,
+            RemoveDone::Home => screen == Mode::Dashboard,
+            RemoveDone::Off => false,
+        };
+        let reads = self.history.reads().iter();
+        reads.filter(move |r| !(drop_done && r.finished()))
+    }
+
     /// Current zoom as a whole percentage, for the status bar.
     pub fn zoom_percent(&self) -> u32 {
         (self.view_zoom * 100.0).round() as u32
@@ -435,6 +447,10 @@ impl App {
         }
         if self.mode != before {
             debug!("mode {before:?} -> {:?} on {:?}", self.mode, key.code);
+            if self.mode == Mode::Dashboard {
+                // Reading or a setting may have emptied a recent list.
+                self.menu_fix();
+            }
         }
     }
 
@@ -502,11 +518,12 @@ impl App {
         }
     }
 
-    /// Whether `item` can be picked now: Continue and Recent need something
-    /// read, Bookmarks something marked.
+    /// Whether `item` can be picked now: Continue and Recent need a read
+    /// to list, Bookmarks something marked.
     pub fn menu_enabled(&self, item: &MenuItem) -> bool {
         match item.action {
-            Action::Continue | Action::Recent => !self.history.is_empty(),
+            Action::Continue => self.reads(Mode::Dashboard).next().is_some(),
+            Action::Recent => self.reads(Mode::Recent).next().is_some(),
             Action::Bookmarks => !self.bookmarks.list().is_empty(),
             _ => true,
         }
@@ -572,7 +589,7 @@ impl App {
         if self.mode == Mode::Bookmarks {
             self.bookmarks.list().len()
         } else {
-            self.history.reads().len()
+            self.reads(Mode::Recent).count()
         }
     }
 
@@ -608,10 +625,10 @@ impl App {
         self.menu_fix();
     }
 
-    /// Open the `i`th most recent read, if there is one.
+    /// Open the `i`th read listed on the current screen, if there is one.
     fn open_recent(&mut self, i: usize) {
-        if let Some(read) = self.history.reads().get(i) {
-            let (dir, page) = (read.dir.clone(), read.page);
+        let read = self.reads(self.mode).nth(i);
+        if let Some((dir, page)) = read.map(|r| (r.dir.clone(), r.page)) {
             self.open_read(dir, page);
         }
     }
@@ -1059,7 +1076,7 @@ mod tests {
         let root = scan::fixture::tree(
             "history",
             &["v1", "v2"],
-            &["v1/1.png", "v1/2.png", "v1/3.png", "v2/1.png"],
+            &["v1/1.png", "v1/2.png", "v1/3.png", "v2/1.png", "v2/2.png"],
         );
         let mut history = History::default();
         history.record(&root.join("gone"), 0, 5);
@@ -1122,6 +1139,65 @@ mod tests {
         assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.join("v2")));
         press(&mut app, KeyCode::Char('Q'));
         assert!(app.quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finished_reads_leave_the_recent_lists() {
+        let pages = ["v1/1.png", "v1/2.png", "v2/1.png", "v2/2.png"];
+        let root = scan::fixture::tree("finished", &["v1", "v2"], &pages);
+        let (v1, v2) = (root.join("v1"), root.join("v2"));
+        let mut history = History::default();
+        history.record(&v1, 0, 2);
+        history.record(&v2, 0, 2);
+        let mut app = App::home(root.clone(), Config::default(), history);
+        let listed = |app: &App, screen| -> Vec<PathBuf> {
+            app.reads(screen).map(|r| r.dir.clone()).collect()
+        };
+        let both = vec![v2.clone(), v1.clone()];
+        assert_eq!(listed(&app, Mode::Dashboard), both);
+
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+        for screen in [Mode::Dashboard, Mode::Recent] {
+            assert_eq!(listed(&app, screen), vec![v1.clone()], "{screen:?}");
+        }
+        assert!(app.history.get(&v2).unwrap().done, "history keeps it");
+
+        app.config.remove_done = Some(RemoveDone::Home);
+        assert_eq!(listed(&app, Mode::Dashboard), vec![v1.clone()]);
+        assert_eq!(listed(&app, Mode::Recent), both);
+        press(&mut app, KeyCode::Char('r'));
+        app.sync_preview();
+        assert_eq!(app.preview.path, Some(v2.join("2.png")));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.cwd, v2, "opens the row shown in Recent");
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+
+        app.config.remove_done = Some(RemoveDone::Off);
+        assert_eq!(listed(&app, Mode::Dashboard), both);
+
+        app.config.remove_done = None;
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.cwd, v1, "1 opens the first row shown");
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(listed(&app, Mode::Recent), Vec::<PathBuf>::new());
+        assert_eq!(MENU[app.menu].action, Action::Library, "off Continue");
+        for c in ['c', 'r', '1'] {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.mode, Mode::Dashboard, "nothing left to open");
+
+        app.open_path(&v1);
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(listed(&app, Mode::Recent), [v1], "rereading lists it");
         let _ = std::fs::remove_dir_all(&root);
     }
 

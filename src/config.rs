@@ -17,6 +17,17 @@ pub enum Graphics {
     Halfblocks,
 }
 
+/// Which recent lists drop finished reads; the history itself keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoveDone {
+    /// The dashboard and the Recent screen.
+    All,
+    /// The dashboard only.
+    Home,
+    Off,
+}
+
 /// Persisted user configuration, stored as TOML at
 /// `$XDG_CONFIG_HOME/tankobon/config.toml` (falling back to
 /// `$HOME/.config/tankobon/config.toml`).
@@ -48,6 +59,9 @@ pub struct Config {
     /// Graphics protocol; `None` keeps what the terminal query detected.
     #[serde(default)]
     pub protocol: Option<Graphics>,
+    /// Drop finished reads from the recent lists (default all).
+    #[serde(default)]
+    pub remove_done: Option<RemoveDone>,
     /// File to save to; `None` (tests, defaults) never writes.
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -64,6 +78,10 @@ impl Config {
 
     pub fn preload(&self) -> usize {
         self.preload.unwrap_or(2)
+    }
+
+    pub fn remove_done(&self) -> RemoveDone {
+        self.remove_done.unwrap_or(RemoveDone::All)
     }
 
     /// Write the config to the file it was loaded from, creating its
@@ -113,16 +131,19 @@ mod tests {
         let mut cfg = load_from(path.clone());
         assert_eq!(cfg.library, Some(PathBuf::from("/m")));
         assert!(cfg.preview() && cfg.preload() == 2 && cfg.fit() == FitMode::Height);
+        assert_eq!(cfg.remove_done(), RemoveDone::All);
 
         cfg.preview = Some(false);
         cfg.fit = Some(FitMode::Width);
         cfg.protocol = Some(Graphics::Halfblocks);
+        cfg.remove_done = Some(RemoveDone::Home);
         cfg.save().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("fit = \"width\"") && text.contains("protocol = \"halfblocks\""));
         let back = load_from(path);
         assert_eq!((back.preview(), back.fit()), (false, FitMode::Width));
         assert_eq!(back.protocol, Some(Graphics::Halfblocks));
+        assert_eq!(back.remove_done(), RemoveDone::Home);
         let _ = fs::remove_dir_all(&dir);
     }
 }

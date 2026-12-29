@@ -1,7 +1,7 @@
 //! The Options screen's settings: one table row per config value, each able
 //! to show, step and reset itself.
 
-use crate::config::{Config, Graphics};
+use crate::config::{Config, Graphics, RemoveDone};
 use crate::geometry::FitMode;
 
 /// One row of the Options screen.
@@ -33,6 +33,8 @@ const PROTOCOLS: &[Option<Graphics>] = &[
     Some(Graphics::Iterm2),
     Some(Graphics::Halfblocks),
 ];
+
+const REMOVE_DONE: &[RemoveDone] = &[RemoveDone::All, RemoveDone::Home, RemoveDone::Off];
 
 pub const SETTINGS: &[Setting] = &[
     Setting {
@@ -80,6 +82,13 @@ pub const SETTINGS: &[Setting] = &[
         step: |c, d| c.protocol = cycle(PROTOCOLS, c.protocol, d),
         reset: |c| c.protocol = None,
     },
+    Setting {
+        label: "Auto-remove done",
+        hint: "drops finished reads from recent lists; Library still marks them done",
+        get: |c| remove_done_name(c.remove_done()).to_string(),
+        step: |c, d| c.remove_done = Some(cycle(REMOVE_DONE, c.remove_done(), d)),
+        reset: |c| c.remove_done = None,
+    },
 ];
 
 /// The value `dir` places after `current` in `values`, wrapping both ways.
@@ -110,6 +119,14 @@ fn graphics_name(g: Graphics) -> &'static str {
     }
 }
 
+fn remove_done_name(r: RemoveDone) -> &'static str {
+    match r {
+        RemoveDone::All => "everywhere",
+        RemoveDone::Home => "home only",
+        RemoveDone::Off => "off",
+    }
+}
+
 /// Effective sixel gray levels, as the renderer uses them.
 fn gray_levels(c: &Config) -> u16 {
     c.sixel_gray_levels.unwrap_or(crate::render::GRAY_LEVELS)
@@ -130,19 +147,26 @@ mod tests {
     fn every_setting_steps_and_resets() {
         let mut c = Config::default();
         let shown = |c: &Config| SETTINGS.iter().map(|s| (s.get)(c)).collect::<Vec<_>>();
-        assert_eq!(shown(&c), ["on", "height", "2", "off", "32", "auto"]);
+        let defaults = ["on", "height", "2", "off", "32", "auto", "everywhere"];
+        assert_eq!(shown(&c), defaults);
         for s in SETTINGS {
             (s.step)(&mut c, 1);
         }
-        assert_eq!(shown(&c), ["off", "width", "3", "800", "64", "sixel"]);
+        assert_eq!(
+            shown(&c),
+            ["off", "width", "3", "800", "64", "sixel", "home only"]
+        );
         for s in SETTINGS {
             (s.step)(&mut c, -1);
             (s.step)(&mut c, -1);
         }
-        assert_eq!(shown(&c), ["off", "width", "1", "3200", "16", "halfblocks"]);
+        assert_eq!(
+            shown(&c),
+            ["off", "width", "1", "3200", "16", "halfblocks", "off"]
+        );
         for s in SETTINGS {
             (s.reset)(&mut c);
         }
-        assert_eq!(shown(&c), ["on", "height", "2", "off", "32", "auto"]);
+        assert_eq!(shown(&c), defaults);
     }
 }

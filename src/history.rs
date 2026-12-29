@@ -22,9 +22,23 @@ pub struct Read {
 }
 
 impl Read {
-    /// Short progress tag: `p.12/40` or `done`.
+    /// Short progress tag: `p.12/40`, or `done` once it was read through.
     pub fn mark(&self) -> String {
-        if self.done {
+        self.tag(self.done)
+    }
+
+    /// Like `mark`, but a done folder being reread shows its page again.
+    pub fn place(&self) -> String {
+        self.tag(self.finished())
+    }
+
+    /// Whether it was left on its last page; unlike `done`, rereading clears it.
+    pub fn finished(&self) -> bool {
+        self.page + 1 >= self.pages
+    }
+
+    fn tag(&self, done: bool) -> String {
+        if done {
             "done".to_string()
         } else {
             format!("p.{}/{}", self.page + 1, self.pages)
@@ -83,17 +97,15 @@ impl History {
 
     /// Note that `page` of `pages` in `dir` is shown and move `dir` to the front.
     pub fn record(&mut self, dir: &Path, page: usize, pages: usize) {
-        let done = self.get(dir).is_some_and(|r| r.done) || page + 1 >= pages;
+        let mut read = Read {
+            dir: dir.to_path_buf(),
+            page,
+            pages,
+            done: self.get(dir).is_some_and(|r| r.done),
+        };
+        read.done |= read.finished();
         self.remove(dir);
-        self.reads.insert(
-            0,
-            Read {
-                dir: dir.to_path_buf(),
-                page,
-                pages,
-                done,
-            },
-        );
+        self.reads.insert(0, read);
         self.reads.truncate(MAX_READS);
     }
 }
@@ -113,7 +125,11 @@ mod tests {
         assert_eq!(dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert!(h.get(Path::new("/a")).unwrap().done);
         h.record(Path::new("/a"), 0, 3);
-        assert_eq!(h.get(Path::new("/a")).unwrap().mark(), "done");
+        let a = h.get(Path::new("/a")).unwrap();
+        assert_eq!(
+            (a.mark(), a.place(), a.finished()),
+            ("done".into(), "p.1/3".into(), false)
+        );
         assert_eq!(h.get(Path::new("/b")).unwrap().mark(), "p.2/3");
 
         for i in 0..60 {
