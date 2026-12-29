@@ -169,8 +169,9 @@ impl Pane {
 /// own loader and renderer, so View's page cache stays untouched.
 #[derive(Default)]
 pub struct Preview {
-    /// Selected entry the preview was resolved for; rescans only on change.
-    key: Option<PathBuf>,
+    /// Selected entry the preview was resolved for, with the page left at in
+    /// Recent; rescans only on change.
+    key: Option<(PathBuf, Option<usize>)>,
     /// Image shown for that entry, `None` when it has no pages.
     pub path: Option<PathBuf>,
     pub pane: Pane,
@@ -337,22 +338,39 @@ impl App {
 
     /// Whether the current screen has a preview pane.
     pub fn wants_preview(&self) -> bool {
-        self.config.preview() && matches!(self.mode, Mode::Browse | Mode::Open | Mode::Setup)
+        self.config.preview()
+            && matches!(
+                self.mode,
+                Mode::Browse | Mode::Open | Mode::Setup | Mode::Recent
+            )
     }
 
     /// Resolve the preview for the selected entry: an image is itself, a
-    /// folder its own first page (none for a folder of folders). True when the
-    /// selection changed, so the caller can restart the decode of
-    /// `preview.path`.
+    /// folder its own first page (none for a folder of folders), a recent read
+    /// the page it was left at. True when the selection changed, so the caller
+    /// can restart the decode of `preview.path`.
     pub fn sync_preview(&mut self) -> bool {
-        let entry = self.entries.get(self.selected);
-        let key = entry.map(|e| e.path.clone());
+        let (key, is_image) = if self.mode == Mode::Recent {
+            let read = self.history.reads().get(self.saved);
+            (read.map(|r| (r.dir.clone(), Some(r.page))), false)
+        } else {
+            let entry = self.entries.get(self.selected);
+            (
+                entry.map(|e| (e.path.clone(), None)),
+                entry.is_some_and(|e| e.kind == EntryKind::Image),
+            )
+        };
         if key == self.preview.key {
             return false;
         }
-        let path = entry.and_then(|e| match e.kind {
-            EntryKind::Image => Some(e.path.clone()),
-            EntryKind::Dir => scan::scan_dir(&e.path).images.first().cloned(),
+        let path = key.as_ref().and_then(|(path, page)| {
+            if is_image {
+                return Some(path.clone());
+            }
+            let mut images = scan::scan_dir(path).images;
+            // Clamped like open_read: pages may have been removed since.
+            let last = images.len().checked_sub(1)?;
+            Some(images.swap_remove(page.unwrap_or(0).min(last)))
         });
         self.preview = Preview {
             key,
@@ -1259,6 +1277,37 @@ mod tests {
         assert_eq!(target(), Some(root.join("vol/a.png")));
         assert_eq!(target(), Some(root.join("p.png")));
         assert!(!app.sync_preview(), "unchanged selection");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recent_previews_the_page_left_at() {
+        let root = scan::fixture::tree(
+            "preview-recent",
+            &["v1", "v2"],
+            &["v1/1.png", "v1/2.png", "v1/3.png", "v2/1.png"],
+        );
+        let mut history = History::default();
+        history.record(&root.join("gone"), 1, 5);
+        history.record(&root.join("v2"), 7, 9);
+        history.record(&root.join("v1"), 1, 3);
+        let mut app = App::home(root.clone(), Config::default(), history);
+        press(&mut app, KeyCode::Char('b'));
+        app.sync_preview();
+        assert_eq!(app.preview.path, Some(root.join("v1/1.png")));
+        press(&mut app, KeyCode::Char('q'));
+
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.wants_preview());
+        assert!(app.sync_preview(), "same folder, other page");
+        assert_eq!(app.preview.path, Some(root.join("v1/2.png")));
+        assert!(!app.sync_preview(), "unchanged selection");
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app.sync_preview());
+        assert_eq!(app.preview.path, Some(root.join("v2/1.png")), "clamped");
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app.sync_preview());
+        assert_eq!(app.preview.path, None, "missing folder");
         let _ = std::fs::remove_dir_all(&root);
     }
 

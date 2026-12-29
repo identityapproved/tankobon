@@ -64,9 +64,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Setup => render_list(frame, app, body, " pick library "),
         Mode::Open => render_list(frame, app, body, " open "),
         Mode::Recent => {
+            let list = render_preview(frame, app, body);
             let reads = app.history.reads().iter();
             let rows = reads.map(|r| (r.dir.as_path(), r.mark()));
-            render_saved(frame, body, " recent ", rows, app.saved);
+            render_saved(frame, list, " recent ", rows, app.saved);
         }
         Mode::Bookmarks => {
             let marks = app.bookmarks.list().iter();
@@ -306,23 +307,31 @@ fn render_saved<'a>(
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// Shared directory listing used by both Browse and Setup: directories (with a
-/// trailing `/` and dimmed) above images.
-/// A list screen, with the preview pane on the right when it fits.
-fn render_list(frame: &mut Frame, app: &mut App, area: Rect, title: &str) {
-    let mut area = area;
-    if let Some(pane) = preview_pane(area) {
-        area.width -= pane.width;
-        let preview = &mut app.preview;
-        if preview.path.is_some() {
-            render_picture(frame, " preview ", &mut preview.pane, pane);
-        } else {
-            let block = Block::default().borders(Borders::ALL).title(" preview ");
-            let inner = block.inner(pane);
-            frame.render_widget(block, pane);
-            frame.render_widget(Paragraph::new("no pages").style(dim()), inner);
-        }
+/// Draw the preview pane on the right of `area` when it is on and fits;
+/// returns what is left for the list.
+fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
+    let Some(pane) = preview_pane(area).filter(|_| app.wants_preview()) else {
+        return area;
+    };
+    let preview = &mut app.preview;
+    if preview.path.is_some() {
+        render_picture(frame, " preview ", &mut preview.pane, pane);
+    } else {
+        let block = Block::default().borders(Borders::ALL).title(" preview ");
+        let inner = block.inner(pane);
+        frame.render_widget(block, pane);
+        frame.render_widget(Paragraph::new("no pages").style(dim()), inner);
     }
+    Rect {
+        width: area.width - pane.width,
+        ..area
+    }
+}
+
+/// Shared directory listing used by Browse, Open and Setup: directories (with
+/// a trailing `/`) above images, and the preview pane.
+fn render_list(frame: &mut Frame, app: &mut App, area: Rect, title: &str) {
+    let area = render_preview(frame, app, area);
     let items: Vec<ListItem> = app.entries.iter().map(|e| list_item(app, e)).collect();
 
     let list = List::new(items)
@@ -553,6 +562,26 @@ mod tests {
         );
         let narrow = draw(&mut app, 99, 20);
         assert!(!narrow.contains(" preview "), "{narrow}");
+
+        app.history.record(&root.join("v"), 0, 2);
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.sync_preview();
+        let recent = draw(&mut app, 120, 20);
+        let top = recent.lines().next().unwrap();
+        assert!(
+            top.contains(" recent ") && top.contains(" preview "),
+            "{recent}"
+        );
+
+        for c in ['q', 's', 'l', 'q', 'r'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let off = draw(&mut app, 120, 20);
+        assert!(
+            off.contains(" recent ") && !off.contains(" preview "),
+            "{off}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
