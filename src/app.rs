@@ -207,6 +207,8 @@ pub struct App {
     /// Entry the cursor was on in each visited folder, restored on return.
     cursors: HashMap<PathBuf, PathBuf>,
     pub preview: Preview,
+    /// Screen View returns to; `None` is the list the folder belongs to.
+    back: Option<Mode>,
     pub page: usize,
     pub quit: bool,
     /// The page shown in View.
@@ -269,6 +271,7 @@ impl App {
             left_in: HashMap::new(),
             cursors: HashMap::new(),
             preview: Preview::default(),
+            back: None,
             page: 0,
             quit: false,
             view: Pane::new(config.render_max_edge),
@@ -580,7 +583,14 @@ impl App {
             }
             _ => {}
         }
-        // Opening or deleting may have shortened the list.
+        // A missing folder or a delete may have shortened the list; View clamps
+        // on the way back.
+        if self.mode != Mode::View {
+            self.clamp_saved();
+        }
+    }
+
+    fn clamp_saved(&mut self) {
         self.saved = self.saved.min(self.saved_len().saturating_sub(1));
     }
 
@@ -608,7 +618,15 @@ impl App {
     /// Set or clear the bookmark on `page` of the open volume (`None`: on the
     /// volume itself).
     fn toggle_bookmark(&mut self, page: Option<usize>) {
+        // Keep the Bookmarks cursor on its row for the way back.
+        let row = self.bookmarks.list().get(self.saved).cloned();
         let set = self.bookmarks.toggle(&self.cwd, page);
+        let moved = self
+            .bookmarks
+            .list()
+            .iter()
+            .position(|b| Some(b) == row.as_ref());
+        self.saved = moved.unwrap_or(self.saved);
         self.save_bookmarks(match (set, page) {
             (true, Some(p)) => format!("bookmarked p.{}", p + 1),
             (true, None) => "bookmarked volume".to_string(),
@@ -689,6 +707,24 @@ impl App {
         self.settings_changed = true;
     }
 
+    /// Leave View for the screen it was opened from.
+    fn close_view(&mut self) {
+        self.selected = self.page_row();
+        self.mode = self.back.take().unwrap_or_else(|| self.list_mode());
+        if self.mode == Mode::Recent {
+            // Reading moved the folder to the top, or off the list when done.
+            let row = self.reads(Mode::Recent).position(|r| r.dir == self.cwd);
+            self.saved = row.unwrap_or(self.saved);
+        }
+        if matches!(self.mode, Mode::Recent | Mode::Bookmarks) {
+            self.clamp_saved();
+            if self.saved_len() == 0 {
+                self.mode = Mode::Dashboard;
+            }
+        }
+        let _ = self.history.save();
+    }
+
     /// The list a folder belongs to: Browse inside the library, Open outside.
     fn list_mode(&self) -> Mode {
         match &self.library_root {
@@ -712,6 +748,7 @@ impl App {
             self.enter_dir(dir);
             self.mode = Mode::Open;
         }
+        self.back = None;
     }
 
     /// Show `dir` in View at `page` (clamped), with the list cursor on that
@@ -732,6 +769,11 @@ impl App {
         self.page = page.min(self.images.len() - 1);
         self.selected = self.page_row();
         let page = self.page;
+        // Chapter changes inside View keep where it was opened from.
+        if self.mode != Mode::View {
+            let screens = [Mode::Dashboard, Mode::Recent, Mode::Bookmarks];
+            self.back = Some(self.mode).filter(|m| screens.contains(m));
+        }
         self.mode = Mode::View;
         self.goto_page(page);
         true
@@ -744,9 +786,7 @@ impl App {
         match code {
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.selected = self.page_row();
-                self.mode = self.list_mode();
-                let _ = self.history.save();
+                self.close_view();
             }
             KeyCode::Char('n' | ' ') => self.page_next(),
             KeyCode::Char('p') => self.page_prev(),
@@ -846,6 +886,7 @@ impl App {
             EntryKind::Image => {
                 let path = &entry.path;
                 if let Some(index) = self.images.iter().position(|p| p == path) {
+                    self.back = None;
                     self.mode = Mode::View;
                     self.goto_page(index);
                 }
@@ -1091,9 +1132,10 @@ mod tests {
         assert!(app.history.get(&root.join("v1")).unwrap().done);
         press(&mut app, KeyCode::Char('p'));
         press(&mut app, KeyCode::Char('q'));
-        assert_eq!((app.mode, app.cwd.clone()), (Mode::Browse, root.join("v1")));
+        assert_eq!(app.mode, Mode::Dashboard, "back where Continue was");
 
-        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::Browse, root.clone()));
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(
@@ -1124,7 +1166,6 @@ mod tests {
         assert_eq!(dirs, [root.join("v1"), root.join("v2"), root.join("gone")]);
         press(&mut app, KeyCode::Char('2'));
         assert_eq!((app.mode, app.cwd.clone()), (Mode::View, root.join("v2")));
-        press(&mut app, KeyCode::Char('q'));
         press(&mut app, KeyCode::Char('q'));
 
         press(&mut app, KeyCode::Char('r'));
@@ -1160,7 +1201,6 @@ mod tests {
         press(&mut app, KeyCode::Char('c'));
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('q'));
-        press(&mut app, KeyCode::Char('q'));
         for screen in [Mode::Dashboard, Mode::Recent] {
             assert_eq!(listed(&app, screen), vec![v1.clone()], "{screen:?}");
         }
@@ -1185,7 +1225,6 @@ mod tests {
         assert_eq!(app.cwd, v1, "1 opens the first row shown");
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('q'));
-        press(&mut app, KeyCode::Char('q'));
         assert_eq!(listed(&app, Mode::Recent), Vec::<PathBuf>::new());
         assert_eq!(MENU[app.menu].action, Action::Library, "off Continue");
         for c in ['c', 'r', '1'] {
@@ -1198,6 +1237,59 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         press(&mut app, KeyCode::Char('q'));
         assert_eq!(listed(&app, Mode::Recent), [v1], "rereading lists it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_returns_to_where_it_was_opened() {
+        let pages = ["v1/1.png", "v1/2.png", "v2/1.png", "v2/2.png", "v2/3.png"];
+        let root = scan::fixture::tree("back", &["v1", "v2"], &pages);
+        let (v1, v2) = (root.join("v1"), root.join("v2"));
+        let mut history = History::default();
+        history.record(&v1, 0, 2);
+        history.record(&v2, 0, 3);
+        let mut app = App::home(root.clone(), Config::default(), history);
+        let at = |app: &App| (app.mode, app.saved);
+
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.mode, app.cwd.clone()), (Mode::View, v1.clone()));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(at(&app), (Mode::Recent, 0), "cursor follows v1 to the top");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.cwd, v2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Recent, "also after a chapter change");
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(at(&app), (Mode::Recent, 0), "finished v1 left the list");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Dashboard, "nothing left in Recent");
+
+        for page in [2, 1, 0] {
+            app.bookmarks.toggle(&v2, Some(page));
+        }
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(at(&app), (Mode::Bookmarks, 2), "longer than Recent");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('M'));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(at(&app), (Mode::Bookmarks, 3), "same row after an add");
+
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Browse, "opened from the library");
         let _ = std::fs::remove_dir_all(&root);
     }
 
